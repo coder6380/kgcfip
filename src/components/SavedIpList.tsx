@@ -47,7 +47,9 @@ export function SavedIpList() {
     const [isLatencyFilterEnabled, setIsLatencyFilterEnabled] = useState(false);
     const [latencyFilterValue, setLatencyFilterValue] = useState('300');
     const [latencyFilterOperator, setLatencyFilterOperator] = useState<'lte' | 'gte'>('lte');
+    const [latencyResultStatus, setLatencyResultStatus] = useState<'all' | 'success' | 'failure'>('all');
     const [isDownloadSpeedFilterEnabled, setIsDownloadSpeedFilterEnabled] = useState(false);
+    const [downloadResultStatus, setDownloadResultStatus] = useState<'all' | 'success' | 'failure'>('all');
     const [minimumDownloadSpeed, setMinimumDownloadSpeed] = useState('5');
     const [maximumDownloadSpeed, setMaximumDownloadSpeed] = useState('');
     const [downloadDuration, setDownloadDuration] = useState('3000');
@@ -128,9 +130,12 @@ export function SavedIpList() {
         const latency = latencyMeasurement?.status === 'done'
             ? latencyMeasurement.latency ?? -1
             : item.latency;
-        if (isLatencyFilterEnabled && (!isLatencyThresholdValid || latency < 0)) return false;
-        if (isLatencyFilterEnabled && latencyFilterOperator === 'lte' && latency > latencyThreshold) return false;
-        if (isLatencyFilterEnabled && latencyFilterOperator === 'gte' && latency < latencyThreshold) return false;
+        const latencyFailed = latency < 0;
+        if (latencyResultStatus === 'failure' && !latencyFailed) return false;
+        if (latencyResultStatus === 'success' && latencyFailed) return false;
+        if (!latencyFailed && isLatencyFilterEnabled && !isLatencyThresholdValid) return false;
+        if (!latencyFailed && isLatencyFilterEnabled && latencyFilterOperator === 'lte' && latency > latencyThreshold) return false;
+        if (!latencyFailed && isLatencyFilterEnabled && latencyFilterOperator === 'gte' && latency < latencyThreshold) return false;
 
         const speedMeasurement = downloadMeasurements[key];
         const speed = speedMeasurement?.status === 'done'
@@ -138,8 +143,12 @@ export function SavedIpList() {
             : speedMeasurement || item.downloadSpeedError
                 ? undefined
                 : item.downloadSpeedMBps;
+        const speedFailed = downloadMeasurements[key]?.status === 'error' || Boolean(item.downloadSpeedError);
+        const speedSucceeded = typeof speed === 'number';
+        if (downloadResultStatus === 'failure' && !speedFailed) return false;
+        if (downloadResultStatus === 'success' && !speedSucceeded) return false;
         if (isDownloadSpeedFilterEnabled) {
-            if (!isDownloadSpeedRangeValid || typeof speed !== 'number') return false;
+            if (speedFailed || !speedSucceeded || !isDownloadSpeedRangeValid) return false;
             if (minimumDownloadSpeed.trim() && speed < minimumSpeed) return false;
             if (maximumDownloadSpeed.trim() && speed > maximumSpeed) return false;
         }
@@ -647,6 +656,17 @@ export function SavedIpList() {
                     />
                     <label htmlFor="saved-latency-filter-enable" className="cursor-pointer select-none text-sm text-gray-600 dark:text-gray-300">延迟</label>
                     <select
+                        aria-label="延迟测试状态"
+                        value={latencyResultStatus}
+                        onChange={event => setLatencyResultStatus(event.target.value as 'all' | 'success' | 'failure')}
+                        disabled={isAnyTesting}
+                        className="rounded-md border p-1.5 text-sm dark:border-gray-500 dark:bg-gray-600 dark:text-white disabled:opacity-60"
+                    >
+                        <option value="all">全部状态</option>
+                        <option value="success">成功</option>
+                        <option value="failure">失败</option>
+                    </select>
+                    <select
                         aria-label="延迟筛选条件"
                         value={latencyFilterOperator}
                         onChange={event => setLatencyFilterOperator(event.target.value as 'lte' | 'gte')}
@@ -678,6 +698,17 @@ export function SavedIpList() {
                         disabled={isAnyTesting}
                         className="h-4 w-4 rounded border-gray-300 text-purple-600 focus:ring-purple-500"
                     />
+                    <select
+                        aria-label="下载测速状态"
+                        value={downloadResultStatus}
+                        onChange={event => setDownloadResultStatus(event.target.value as 'all' | 'success' | 'failure')}
+                        disabled={isAnyTesting}
+                        className="rounded-md border p-1.5 text-sm dark:border-gray-500 dark:bg-gray-600 dark:text-white disabled:opacity-60"
+                    >
+                        <option value="all">全部状态</option>
+                        <option value="success">成功</option>
+                        <option value="failure">失败</option>
+                    </select>
                     <label htmlFor="saved-speed-filter-value" className="cursor-pointer select-none text-sm text-gray-600 dark:text-gray-300">带宽 ≥</label>
                     <input
                         id="saved-speed-filter-value"

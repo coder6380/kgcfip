@@ -43,6 +43,7 @@ export function ScannerResults({ scanResults, onDeleteResults, onSaveSuccess }: 
     const [isRegionLimitEnabled, setIsRegionLimitEnabled] = useState(false);
     const [latencyFilterValue, setLatencyFilterValue] = useState<string>('300');
     const [latencyFilterOperator, setLatencyFilterOperator] = useState<'lte' | 'gte'>('lte');
+    const [latencyResultStatus, setLatencyResultStatus] = useState<'all' | 'success' | 'failure'>('all');
     const [latencyFilterError, setLatencyFilterError] = useState<string>('');
     const [isSaving, setIsSaving] = useState(false);
     const [sceneName, setSceneName] = useState('');
@@ -54,6 +55,7 @@ export function ScannerResults({ scanResults, onDeleteResults, onSaveSuccess }: 
     const [selectedPorts, setSelectedPorts] = useState<Set<string>>(new Set());
     const [selectedResults, setSelectedResults] = useState<Set<string>>(new Set());
     const [isDownloadSpeedFilterEnabled, setIsDownloadSpeedFilterEnabled] = useState(false);
+    const [downloadResultStatus, setDownloadResultStatus] = useState<'all' | 'success' | 'failure'>('all');
     const [minimumDownloadSpeed, setMinimumDownloadSpeed] = useState('5');
     const [maximumDownloadSpeed, setMaximumDownloadSpeed] = useState('');
     const [downloadDuration, setDownloadDuration] = useState('3000');
@@ -167,8 +169,11 @@ export function ScannerResults({ scanResults, onDeleteResults, onSaveSuccess }: 
             && (!minimumDownloadSpeed.trim() || !maximumDownloadSpeed.trim() || minimumDownloadSpeedValue <= maximumDownloadSpeedValue));
 
     const baseFilteredResults = resultsWithLatency.filter(result => {
-        if (!isLatencyFilterEnabled) return true;
-        if (!isLatencyFormatValid || result.latency < 0) return false;
+        const latencyFailed = result.latency < 0;
+        if (latencyResultStatus === 'failure') return latencyFailed;
+        if (latencyResultStatus === 'success' && latencyFailed) return false;
+        if (!isLatencyFilterEnabled || latencyFailed) return true;
+        if (!isLatencyFormatValid) return false;
         return latencyFilterOperator === 'lte'
             ? result.latency <= effectiveLatencyValue
             : result.latency >= effectiveLatencyValue;
@@ -217,9 +222,15 @@ export function ScannerResults({ scanResults, onDeleteResults, onSaveSuccess }: 
     };
 
     const limitedResults = regionLimitedResults.filter(result => {
-        if (!isDownloadSpeedFilterEnabled) return true;
         const speed = getResultDownloadSpeed(result);
-        if (!isDownloadSpeedRangeValid || typeof speed !== 'number') return false;
+        const measurement = downloadMeasurements[getResultKey(result)];
+        const speedFailed = measurement?.status === 'error' || Boolean(result.downloadSpeedError);
+        const speedSucceeded = typeof speed === 'number';
+        if (downloadResultStatus === 'failure') return speedFailed;
+        if (downloadResultStatus === 'success' && !speedSucceeded) return false;
+        if (!isDownloadSpeedFilterEnabled) return true;
+        if (speedFailed || !speedSucceeded) return false;
+        if (!isDownloadSpeedRangeValid) return false;
         if (minimumDownloadSpeed.trim() && speed < minimumDownloadSpeedValue) return false;
         if (maximumDownloadSpeed.trim() && speed > maximumDownloadSpeedValue) return false;
         return true;
@@ -549,6 +560,16 @@ export function ScannerResults({ scanResults, onDeleteResults, onSaveSuccess }: 
                                     />
                                     <label htmlFor="latency-filter-enable" className="text-sm text-gray-600 dark:text-gray-300 cursor-pointer select-none">延迟</label>
                                     <select
+                                        aria-label="延迟测试状态"
+                                        value={latencyResultStatus}
+                                        onChange={event => setLatencyResultStatus(event.target.value as 'all' | 'success' | 'failure')}
+                                        className="rounded-md border p-1 text-sm dark:border-gray-500 dark:bg-gray-600 dark:text-white"
+                                    >
+                                        <option value="all">全部状态</option>
+                                        <option value="success">成功</option>
+                                        <option value="failure">失败</option>
+                                    </select>
+                                    <select
                                         aria-label="延迟筛选条件"
                                         value={latencyFilterOperator}
                                         onChange={event => setLatencyFilterOperator(event.target.value as 'lte' | 'gte')}
@@ -608,6 +629,16 @@ export function ScannerResults({ scanResults, onDeleteResults, onSaveSuccess }: 
                                         onChange={(e) => setIsDownloadSpeedFilterEnabled(e.target.checked)}
                                         className="h-4 w-4 rounded border-gray-300 text-purple-600 focus:ring-purple-500"
                                     />
+                                    <select
+                                        aria-label="下载测速状态"
+                                        value={downloadResultStatus}
+                                        onChange={event => setDownloadResultStatus(event.target.value as 'all' | 'success' | 'failure')}
+                                        className="rounded-md border p-1 text-sm dark:border-gray-500 dark:bg-gray-600 dark:text-white"
+                                    >
+                                        <option value="all">全部状态</option>
+                                        <option value="success">成功</option>
+                                        <option value="failure">失败</option>
+                                    </select>
                                     <label htmlFor="minimum-download-speed" className="text-sm text-gray-600 dark:text-gray-300 cursor-pointer select-none">下载速度 ≥</label>
                                     <input
                                         id="minimum-download-speed"
