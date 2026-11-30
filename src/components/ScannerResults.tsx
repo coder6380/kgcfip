@@ -42,6 +42,7 @@ export function ScannerResults({ scanResults, onDeleteResults, onSaveSuccess }: 
     const [isLatencyFilterEnabled, setIsLatencyFilterEnabled] = useState(false);
     const [isRegionLimitEnabled, setIsRegionLimitEnabled] = useState(false);
     const [latencyFilterValue, setLatencyFilterValue] = useState<string>('300');
+    const [latencyFilterOperator, setLatencyFilterOperator] = useState<'lte' | 'gte'>('lte');
     const [latencyFilterError, setLatencyFilterError] = useState<string>('');
     const [isSaving, setIsSaving] = useState(false);
     const [sceneName, setSceneName] = useState('');
@@ -54,6 +55,7 @@ export function ScannerResults({ scanResults, onDeleteResults, onSaveSuccess }: 
     const [selectedResults, setSelectedResults] = useState<Set<string>>(new Set());
     const [isDownloadSpeedFilterEnabled, setIsDownloadSpeedFilterEnabled] = useState(false);
     const [minimumDownloadSpeed, setMinimumDownloadSpeed] = useState('5');
+    const [maximumDownloadSpeed, setMaximumDownloadSpeed] = useState('');
     const [downloadDuration, setDownloadDuration] = useState('3000');
     const [isDownloadTesting, setIsDownloadTesting] = useState(false);
     const [resultSortMode, setResultSortMode] = useState<'latency' | 'downloadSpeed'>('latency');
@@ -155,11 +157,22 @@ export function ScannerResults({ scanResults, onDeleteResults, onSaveSuccess }: 
     const isMinimumDownloadSpeedValid = minimumDownloadSpeed.trim() !== ''
         && Number.isFinite(minimumDownloadSpeedValue)
         && minimumDownloadSpeedValue >= 0;
+    const maximumDownloadSpeedValue = Number(maximumDownloadSpeed);
+    const isMaximumDownloadSpeedValid = maximumDownloadSpeed.trim() !== ''
+        && Number.isFinite(maximumDownloadSpeedValue)
+        && maximumDownloadSpeedValue >= 0;
+    const isDownloadSpeedRangeValid = !isDownloadSpeedFilterEnabled
+        || ((!minimumDownloadSpeed.trim() || isMinimumDownloadSpeedValid)
+            && (!maximumDownloadSpeed.trim() || isMaximumDownloadSpeedValid)
+            && (!minimumDownloadSpeed.trim() || !maximumDownloadSpeed.trim() || minimumDownloadSpeedValue <= maximumDownloadSpeedValue));
 
-    const baseFilteredResults = resultsWithLatency.filter(r => isLatencyFilterEnabled
-        ? (isLatencyFormatValid && r.latency > -1 && r.latency <= effectiveLatencyValue)
-        : true
-    );
+    const baseFilteredResults = resultsWithLatency.filter(result => {
+        if (!isLatencyFilterEnabled) return true;
+        if (!isLatencyFormatValid || result.latency < 0) return false;
+        return latencyFilterOperator === 'lte'
+            ? result.latency <= effectiveLatencyValue
+            : result.latency >= effectiveLatencyValue;
+    });
 
     const portCounts = baseFilteredResults.reduce((acc, r) => {
         const key = String(r.port);
@@ -206,7 +219,10 @@ export function ScannerResults({ scanResults, onDeleteResults, onSaveSuccess }: 
     const limitedResults = regionLimitedResults.filter(result => {
         if (!isDownloadSpeedFilterEnabled) return true;
         const speed = getResultDownloadSpeed(result);
-        return isMinimumDownloadSpeedValid && typeof speed === 'number' && speed >= minimumDownloadSpeedValue;
+        if (!isDownloadSpeedRangeValid || typeof speed !== 'number') return false;
+        if (minimumDownloadSpeed.trim() && speed < minimumDownloadSpeedValue) return false;
+        if (maximumDownloadSpeed.trim() && speed > maximumDownloadSpeedValue) return false;
+        return true;
     });
     const sortedResults = [...limitedResults].sort((left, right) => {
         const leftLatency = left.latency > 0 ? left.latency : Number.POSITIVE_INFINITY;
@@ -531,7 +547,17 @@ export function ScannerResults({ scanResults, onDeleteResults, onSaveSuccess }: 
                                         }}
                                         className="h-4 w-4 rounded border-gray-300 text-purple-600 focus:ring-purple-500"
                                     />
-                                    <label htmlFor="latency-filter-enable" className="text-sm text-gray-600 dark:text-gray-300 cursor-pointer select-none">延迟 ≤</label>
+                                    <label htmlFor="latency-filter-enable" className="text-sm text-gray-600 dark:text-gray-300 cursor-pointer select-none">延迟</label>
+                                    <select
+                                        aria-label="延迟筛选条件"
+                                        value={latencyFilterOperator}
+                                        onChange={event => setLatencyFilterOperator(event.target.value as 'lte' | 'gte')}
+                                        disabled={!isLatencyFilterEnabled}
+                                        className="rounded-md border p-1 text-sm dark:border-gray-500 dark:bg-gray-600 dark:text-white disabled:opacity-60"
+                                    >
+                                        <option value="lte">≤</option>
+                                        <option value="gte">≥</option>
+                                    </select>
                                 </div>                                
                                  <div className="flex items-center gap-2">
                                     <input
@@ -582,7 +608,7 @@ export function ScannerResults({ scanResults, onDeleteResults, onSaveSuccess }: 
                                         onChange={(e) => setIsDownloadSpeedFilterEnabled(e.target.checked)}
                                         className="h-4 w-4 rounded border-gray-300 text-purple-600 focus:ring-purple-500"
                                     />
-                                    <label htmlFor="download-speed-filter-enable" className="text-sm text-gray-600 dark:text-gray-300 cursor-pointer select-none">下载速度 ≥</label>
+                                    <label htmlFor="minimum-download-speed" className="text-sm text-gray-600 dark:text-gray-300 cursor-pointer select-none">下载速度 ≥</label>
                                     <input
                                         id="minimum-download-speed"
                                         type="number"
@@ -593,9 +619,21 @@ export function ScannerResults({ scanResults, onDeleteResults, onSaveSuccess }: 
                                         disabled={!isDownloadSpeedFilterEnabled}
                                         className="p-1 border rounded-md w-24 text-sm dark:bg-gray-600 dark:border-gray-500 dark:text-white disabled:bg-gray-200 dark:disabled:bg-gray-800"
                                     />
+                                    <label htmlFor="maximum-download-speed" className="text-sm text-gray-600 dark:text-gray-300 cursor-pointer select-none">≤</label>
+                                    <input
+                                        id="maximum-download-speed"
+                                        type="number"
+                                        min="0"
+                                        step="0.1"
+                                        value={maximumDownloadSpeed}
+                                        onChange={(e) => setMaximumDownloadSpeed(e.target.value)}
+                                        disabled={!isDownloadSpeedFilterEnabled}
+                                        placeholder="不限"
+                                        className="p-1 border rounded-md w-24 text-sm dark:bg-gray-600 dark:border-gray-500 dark:text-white disabled:bg-gray-200 dark:disabled:bg-gray-800"
+                                    />
                                     <span className="text-sm text-gray-600 dark:text-gray-300">MB/s</span>
-                                    {isDownloadSpeedFilterEnabled && !isMinimumDownloadSpeedValid && (
-                                        <span className="text-xs text-red-500">请输入不小于 0 的速度值</span>
+                                    {isDownloadSpeedFilterEnabled && !isDownloadSpeedRangeValid && (
+                                        <span className="text-xs text-red-500">请检查速度范围：数值须不小于 0，且下限不能大于上限</span>
                                     )}
                                 </div>
                             </div>

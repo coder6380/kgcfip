@@ -46,8 +46,10 @@ export function SavedIpList() {
     const [selectedItems, setSelectedItems] = useState<Set<string>>(new Set());
     const [isLatencyFilterEnabled, setIsLatencyFilterEnabled] = useState(false);
     const [latencyFilterValue, setLatencyFilterValue] = useState('300');
+    const [latencyFilterOperator, setLatencyFilterOperator] = useState<'lte' | 'gte'>('lte');
     const [isDownloadSpeedFilterEnabled, setIsDownloadSpeedFilterEnabled] = useState(false);
     const [minimumDownloadSpeed, setMinimumDownloadSpeed] = useState('5');
+    const [maximumDownloadSpeed, setMaximumDownloadSpeed] = useState('');
     const [downloadDuration, setDownloadDuration] = useState('3000');
     const [isDownloadTesting, setIsDownloadTesting] = useState(false);
     const [downloadProgress, setDownloadProgress] = useState({ completed: 0, total: 0, currentIp: '' });
@@ -111,6 +113,14 @@ export function SavedIpList() {
     const isMinimumSpeedValid = minimumDownloadSpeed.trim() !== ''
         && Number.isFinite(minimumSpeed)
         && minimumSpeed >= 0;
+    const maximumSpeed = Number(maximumDownloadSpeed);
+    const isMaximumSpeedValid = maximumDownloadSpeed.trim() !== ''
+        && Number.isFinite(maximumSpeed)
+        && maximumSpeed >= 0;
+    const isDownloadSpeedRangeValid = !isDownloadSpeedFilterEnabled
+        || ((!minimumDownloadSpeed.trim() || isMinimumSpeedValid)
+            && (!maximumDownloadSpeed.trim() || isMaximumSpeedValid)
+            && (!minimumDownloadSpeed.trim() || !maximumDownloadSpeed.trim() || minimumSpeed <= maximumSpeed));
     const filteredItems = items.filter(item => {
         if (!selectedScenes.has(item.sceneName)) return false;
         const key = getSavedResultKey(item);
@@ -118,8 +128,9 @@ export function SavedIpList() {
         const latency = latencyMeasurement?.status === 'done'
             ? latencyMeasurement.latency ?? -1
             : item.latency;
-        if (isLatencyFilterEnabled
-            && (!isLatencyThresholdValid || latency < 0 || latency > latencyThreshold)) return false;
+        if (isLatencyFilterEnabled && (!isLatencyThresholdValid || latency < 0)) return false;
+        if (isLatencyFilterEnabled && latencyFilterOperator === 'lte' && latency > latencyThreshold) return false;
+        if (isLatencyFilterEnabled && latencyFilterOperator === 'gte' && latency < latencyThreshold) return false;
 
         const speedMeasurement = downloadMeasurements[key];
         const speed = speedMeasurement?.status === 'done'
@@ -127,8 +138,11 @@ export function SavedIpList() {
             : speedMeasurement || item.downloadSpeedError
                 ? undefined
                 : item.downloadSpeedMBps;
-        if (isDownloadSpeedFilterEnabled
-            && (!isMinimumSpeedValid || typeof speed !== 'number' || speed < minimumSpeed)) return false;
+        if (isDownloadSpeedFilterEnabled) {
+            if (!isDownloadSpeedRangeValid || typeof speed !== 'number') return false;
+            if (minimumDownloadSpeed.trim() && speed < minimumSpeed) return false;
+            if (maximumDownloadSpeed.trim() && speed > maximumSpeed) return false;
+        }
         return true;
     });
     const filteredItemsSorted = [...filteredItems].sort((a, b) => {
@@ -631,7 +645,17 @@ export function SavedIpList() {
                         disabled={isAnyTesting}
                         className="h-4 w-4 rounded border-gray-300 text-purple-600 focus:ring-purple-500"
                     />
-                    <label htmlFor="saved-latency-filter-enable" className="cursor-pointer select-none text-sm text-gray-600 dark:text-gray-300">延迟 ≤</label>
+                    <label htmlFor="saved-latency-filter-enable" className="cursor-pointer select-none text-sm text-gray-600 dark:text-gray-300">延迟</label>
+                    <select
+                        aria-label="延迟筛选条件"
+                        value={latencyFilterOperator}
+                        onChange={event => setLatencyFilterOperator(event.target.value as 'lte' | 'gte')}
+                        disabled={!isLatencyFilterEnabled || isAnyTesting}
+                        className="rounded-md border p-1.5 text-sm dark:border-gray-500 dark:bg-gray-600 dark:text-white disabled:opacity-60"
+                    >
+                        <option value="lte">≤</option>
+                        <option value="gte">≥</option>
+                    </select>
                     <input
                         id="saved-latency-filter-value"
                         type="number"
@@ -654,7 +678,7 @@ export function SavedIpList() {
                         disabled={isAnyTesting}
                         className="h-4 w-4 rounded border-gray-300 text-purple-600 focus:ring-purple-500"
                     />
-                    <label htmlFor="saved-speed-filter-enable" className="cursor-pointer select-none text-sm text-gray-600 dark:text-gray-300">带宽 ≥</label>
+                    <label htmlFor="saved-speed-filter-value" className="cursor-pointer select-none text-sm text-gray-600 dark:text-gray-300">带宽 ≥</label>
                     <input
                         id="saved-speed-filter-value"
                         type="number"
@@ -663,10 +687,23 @@ export function SavedIpList() {
                         value={minimumDownloadSpeed}
                         onChange={event => setMinimumDownloadSpeed(event.target.value)}
                         disabled={!isDownloadSpeedFilterEnabled || isAnyTesting}
+                        placeholder="不限"
+                        className="w-24 rounded-md border p-1.5 text-sm dark:border-gray-500 dark:bg-gray-600 dark:text-white disabled:bg-gray-200 dark:disabled:bg-gray-800"
+                    />
+                    <label htmlFor="saved-speed-filter-maximum" className="text-sm text-gray-600 dark:text-gray-300">≤</label>
+                    <input
+                        id="saved-speed-filter-maximum"
+                        type="number"
+                        min="0"
+                        step="0.1"
+                        value={maximumDownloadSpeed}
+                        onChange={event => setMaximumDownloadSpeed(event.target.value)}
+                        disabled={!isDownloadSpeedFilterEnabled || isAnyTesting}
+                        placeholder="不限"
                         className="w-24 rounded-md border p-1.5 text-sm dark:border-gray-500 dark:bg-gray-600 dark:text-white disabled:bg-gray-200 dark:disabled:bg-gray-800"
                     />
                     <span className="text-sm text-gray-600 dark:text-gray-300">MB/s</span>
-                    {isDownloadSpeedFilterEnabled && !isMinimumSpeedValid && <span className="text-xs text-red-500">请输入不小于 0 的速度</span>}
+                    {isDownloadSpeedFilterEnabled && !isDownloadSpeedRangeValid && <span className="text-xs text-red-500">请检查带宽范围，下限不能大于上限</span>}
                 </div>
                 <span className="ml-auto text-xs text-gray-500 dark:text-gray-400">筛选结果 {filteredItems.length} 条</span>
             </div>
