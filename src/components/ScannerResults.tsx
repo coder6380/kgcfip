@@ -7,13 +7,15 @@ import {
   measureIpLatency,
 } from '../utils/scanner';
 import { useToast } from './Toast';
-import { Copy, Gauge, ListFilter, RefreshCw, Save, StopCircle } from 'lucide-react';
+import { Copy, Gauge, ListFilter, RefreshCw, Save, StopCircle, Trash2 } from 'lucide-react';
 import { RegionDisplay } from './RegionDisplay';
 import { getColoName } from '../utils/colo';
 import { formatIpTextLine } from '../utils/ipTextFormat';
+import { useConfirm } from './ConfirmDialog';
 
 interface IpScannerResultsAndSaveProps {
     scanResults: ScanResult[];
+    onDeleteResults: (endpointKeys: Set<string>) => void;
     onSaveSuccess?: () => void;
 }
 
@@ -34,7 +36,7 @@ const getResultKey = (result: Pick<ScanResult, 'ip' | 'port'>) => `${result.ip}:
 const uniqueResultsByEndpoint = (results: ScanResult[]) =>
     Array.from(new Map(results.map(result => [getResultKey(result), result])).values());
 
-export function ScannerResults({ scanResults, onSaveSuccess }: IpScannerResultsAndSaveProps) {
+export function ScannerResults({ scanResults, onDeleteResults, onSaveSuccess }: IpScannerResultsAndSaveProps) {
     const [ipsPerRegion, setIpsPerRegion] = useState<string>(String(DEFAULT_IPS_PER_REGION));
     const [ipsPerRegionError, setIpsPerRegionError] = useState<string>('');
     const [isLatencyFilterEnabled, setIsLatencyFilterEnabled] = useState(false);
@@ -69,6 +71,7 @@ export function ScannerResults({ scanResults, onSaveSuccess }: IpScannerResultsA
     const portFilterTouched = useRef(false);
     const knownRegionsRef = useRef(new Set<string>());
     const knownPortsRef = useRef(new Set<string>());
+    const { confirm } = useConfirm();
 
     const resultsWithLatency = scanResults.map(result => {
         const measurement = latencyMeasurements[getResultKey(result)];
@@ -227,6 +230,7 @@ export function ScannerResults({ scanResults, onSaveSuccess }: IpScannerResultsA
         return { result, resultKey, rowKey: `${resultKey}#${occurrence}` };
     });
     const selectedVisibleResults = limitedResults.filter(result => selectedResults.has(getResultKey(result)));
+    const selectedDeletionResults = resultsWithLatency.filter(result => selectedResults.has(getResultKey(result)));
     const downloadSpeedTestTargets = selectedVisibleResults.length > 0 ? selectedVisibleResults : regionLimitedResults;
     const latencyTestTargets = uniqueResultsByEndpoint(selectedVisibleResults.length > 0 ? selectedVisibleResults : limitedResults);
     const areAllVisibleResultsSelected = limitedResults.length > 0
@@ -438,6 +442,26 @@ export function ScannerResults({ scanResults, onSaveSuccess }: IpScannerResultsA
             latencyControllerRef.current = null;
             setIsLatencyTesting(false);
         }
+    };
+
+    /** 删除当前测速结果中选中的端点，不影响已保存场景数据。 */
+    const handleDeleteSelectedResults = async () => {
+        if (selectedDeletionResults.length === 0 || isDownloadTesting || isLatencyTesting || isSaving) return;
+        const isConfirmed = await confirm(`确定从当前优选结果中删除选中的 ${selectedDeletionResults.length} 个 IP/域名吗？此操作不会删除已保存列表中的记录。`, {
+            confirmText: '删除选中',
+        });
+        if (!isConfirmed) return;
+
+        const endpointKeys = new Set(selectedDeletionResults.map(getResultKey));
+        onDeleteResults(endpointKeys);
+        setSelectedResults(previous => {
+            const next = new Set(previous);
+            endpointKeys.forEach(key => next.delete(key));
+            return next;
+        });
+        setLatencyMeasurements(previous => Object.fromEntries(Object.entries(previous).filter(([key]) => !endpointKeys.has(key))));
+        setDownloadMeasurements(previous => Object.fromEntries(Object.entries(previous).filter(([key]) => !endpointKeys.has(key))));
+        showToast(`已从当前优选结果删除 ${endpointKeys.size} 个 IP/域名`, 'success');
     };
 
     const handleSave = async () => {
@@ -928,6 +952,15 @@ export function ScannerResults({ scanResults, onSaveSuccess }: IpScannerResultsA
                             </button>
                         </div>
 
+                        <button
+                            type="button"
+                            onClick={() => void handleDeleteSelectedResults()}
+                            disabled={isSaving || isDownloadTesting || isLatencyTesting || selectedDeletionResults.length === 0}
+                            className="flex items-center rounded-md bg-red-600 px-4 py-2 font-bold text-white transition-colors hover:bg-red-700 disabled:cursor-not-allowed disabled:bg-gray-400"
+                        >
+                            <Trash2 className="mr-2 h-4 w-4" />
+                            删除选中 ({selectedDeletionResults.length})
+                        </button>
                         <button
                             onClick={handleSave}
                             disabled={isSaving || isDownloadTesting || isLatencyTesting || selectedVisibleResults.length === 0 || !sceneName.trim()}

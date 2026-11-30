@@ -189,8 +189,8 @@ export async function measureIpDownloadSpeed(
 /** 主扫描允许设置的最大延迟限制（毫秒），不包含连接预热耗时。 */
 export const MAX_SCAN_LATENCY_MS = 3000;
 
-/** 列表手动复测单个目标的总时限（毫秒），包含解析、预热和正式请求。 */
-const RETEST_TIMEOUT_MS = 1000;
+/** 保存结果列表手动复测单个目标的总时限（毫秒），包含解析、预热和正式请求。 */
+export const BROWSER_RETEST_TIMEOUT_MS = 1000;
 
 export interface IpLatencyMeasurement {
     latency: number;
@@ -204,10 +204,16 @@ export interface IpLatencyMeasurement {
  * @param ip 目标 IP 或域名。
  * @param port 目标 HTTPS 端口。
  * @param signal 停止本轮复测的可选信号。
+ * @param timeout 解析、预热及正式请求共用的总时限（毫秒），默认 1000。
  * @returns 正式请求的延迟及机房；失败或取消时返回错误原因。
  */
-export function measureIpLatency(ip: string, port: number, signal?: AbortSignal): Promise<IpLatencyMeasurement> {
-    return measureLatency(ip, port, RETEST_TIMEOUT_MS, signal, RETEST_TIMEOUT_MS);
+export function measureIpLatency(
+    ip: string,
+    port: number,
+    signal?: AbortSignal,
+    timeout = BROWSER_RETEST_TIMEOUT_MS,
+): Promise<IpLatencyMeasurement> {
+    return measureLatency(ip, port, timeout, signal, timeout);
 }
 
 /**
@@ -217,7 +223,7 @@ export function measureIpLatency(ip: string, port: number, signal?: AbortSignal)
  * @param port 目标 HTTPS 端口。
  * @param timeout 正式请求的时限（毫秒），每次预热最多使用其两倍。
  * @param signal 调用方用于停止测速的可选信号。
- * @param overallTimeoutMs 可选的全流程总时限（毫秒）；仅用于列表复测。
+ * @param overallTimeoutMs 可选的全流程总时限（毫秒）；复测时与 timeout 一致。
  * @returns 正式请求的延迟及机房；失败或取消时返回错误原因。
  */
 async function measureLatency(

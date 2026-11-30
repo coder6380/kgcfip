@@ -13,6 +13,7 @@ function App() {
   const [cfIps, setCfIps] = useState<CloudflareIps | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
   const [scanResults, setScanResults] = useState<ScanResult[]>([]);
+  const [removedScanResultKeys, setRemovedScanResultKeys] = useState<Set<string>>(new Set());
   const [theme, setTheme] = useState<'light' | 'dark' | 'system'>('system');
 
   useEffect(() => {
@@ -134,8 +135,16 @@ function App() {
           <CloudflareIpList onDataLoaded={setCfIps} />
           
 
-          <ScannerConfig cfIps={cfIps} onScanComplete={setScanResults} onScanProgress={setScanResults} />
-          <ScannerResults scanResults={scanResults} onSaveSuccess={() => setRefreshKey(k => k + 1)} />
+          <ScannerConfig
+            cfIps={cfIps}
+            onScanComplete={(results) => { setRemovedScanResultKeys(new Set()); setScanResults(results); }}
+            onScanProgress={(results) => setScanResults(results.filter(result => !removedScanResultKeys.has(`${result.ip}:${result.port}`)))}
+          />
+          <ScannerResults
+            scanResults={scanResults}
+            onDeleteResults={(endpointKeys) => setRemovedScanResultKeys(previous => new Set([...previous, ...endpointKeys]))}
+            onSaveSuccess={() => setRefreshKey(k => k + 1)}
+          />
 
           <SavedIpList key={refreshKey} />
 

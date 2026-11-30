@@ -37,7 +37,7 @@ export function ApiDocs({ apiToken }: ApiDocsProps) {
                 接口支持以下筛选参数：
             </p>
             <ul className="text-sm text-gray-500 dark:text-gray-400 list-disc list-inside space-y-1 mb-4">
-                <li><code>scene=场景名称</code>: 按场景名称筛选，例如 <code>scene=家庭电信</code></li>
+                <li><code>scene=场景名称</code>: 按场景名称筛选，可重复传入以合并多个场景，例如 <code>scene=家庭电信&amp;scene=家庭联通</code></li>
                 <li><code>latency=毫秒数</code>: 筛选延迟小于等于指定值的IP，例如 <code>latency=200</code></li>
                 <li><code>region=地区代码</code>: 按Cloudflare地区代码筛选 (例如: LAX, SJC)，不区分大小写。例如 <code>region=SJC</code></li>
                 <li><code>count=数量</code>: 返回指定数量的IP（按延迟排序），例如 <code>count=10</code></li>
@@ -46,7 +46,7 @@ export function ApiDocs({ apiToken }: ApiDocsProps) {
                 示例:
             </p>
             <div className="text-sm text-gray-500 dark:text-gray-400 mb-2">
-                    {`${window.location.origin}/api/getips?token=${apiToken || 'TOKEN'}&scene=家庭电信&latency=200&region=SJC&count=10`}
+                    {`${window.location.origin}/api/getips?token=${apiToken || 'TOKEN'}&scene=家庭电信&scene=家庭联通&latency=200&region=SJC&count=10`}
             </div>
         </div>
     );

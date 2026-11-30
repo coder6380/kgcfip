@@ -70,7 +70,7 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
     const { request, env } = context;
     const url = new URL(request.url);
     const token = url.searchParams.get('token');
-    const sceneParam = url.searchParams.get('scene');
+    const sceneParams = url.searchParams.getAll('scene').map(scene => scene.trim()).filter(Boolean);
     const latencyParam = url.searchParams.get('latency');
     const regionParam = url.searchParams.get('region');
     const countParam = url.searchParams.get('count');
@@ -85,8 +85,9 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
 
     try {
         let keys: { name: string }[] = [];
-        if (sceneParam) {
-            keys = [{ name: `scene:${sceneParam}` }];
+        if (sceneParams.length > 0) {
+            // 用 Set 去重，避免调用方重复传同一场景时重复输出 IP。
+            keys = Array.from(new Set(sceneParams), sceneName => ({ name: `scene:${sceneName}` }));
         } else {
             const list = await env.IP_KV.list({ prefix: 'scene:' });
             keys = list.keys;
