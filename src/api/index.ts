@@ -139,6 +139,21 @@ export async function deleteCustomIpProvider(id: string): Promise<CloudflareIps>
     return handleResponse<CloudflareIps>(response);
 }
 
+/**
+ * 按指定顺序保存自定义服务商列表。
+ *
+ * @param providerIds 排序后的服务商 ID 列表。
+ * @returns 更新后的网段数据。
+ */
+export async function reorderCustomIpProviders(providerIds: string[]): Promise<CloudflareIps> {
+    const response = await authedFetch('/api/cf_ips', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reorder_custom_provider_ids: providerIds }),
+    });
+    return handleResponse<CloudflareIps>(response);
+}
+
 export async function saveResults(sceneName: string, results: ScanResult[], mode: 'overwrite' | 'append'): Promise<void> {
     const response = await authedFetch(`/api/results`, {
         method: 'POST',

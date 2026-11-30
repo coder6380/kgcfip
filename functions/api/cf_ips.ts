@@ -101,9 +101,31 @@ export const onRequestPatch: PagesFunction<Env> = async (context) => {
             custom_ipv4_cidr_text?: unknown;
             custom_provider?: unknown;
             delete_custom_provider_id?: unknown;
+            reorder_custom_provider_ids?: unknown;
         };
         const cached = await env.IP_KV.get<StoredCloudflareIPs>('CF_IPS_DATA', 'json');
         const providers = getCustomIpProviders(cached);
+
+        if (body.reorder_custom_provider_ids !== undefined) {
+            const orderedIds = body.reorder_custom_provider_ids;
+            if (!Array.isArray(orderedIds)
+                || orderedIds.length !== providers.length
+                || orderedIds.some(id => typeof id !== 'string')
+                || new Set(orderedIds).size !== providers.length
+                || providers.some(provider => !orderedIds.includes(provider.id))) {
+                return jsonResponse({ message: '服务商顺序数据无效' }, 400);
+            }
+            const providerMap = new Map(providers.map(provider => [provider.id, provider]));
+            const reordered = (orderedIds as string[]).map(id => providerMap.get(id)!);
+            const legacy = reordered.find(item => item.id === LEGACY_CUSTOM_PROVIDER_ID);
+            const updated: StoredCloudflareIPs = {
+                ipv4_cidrs: cached?.ipv4_cidrs || [], cm_cidrs: cached?.cm_cidrs || [], etag: cached?.etag || '',
+                custom_providers: reordered,
+                custom_ipv4_cidrs: legacy?.cidrs || [], custom_ipv4_cidr_text: legacy?.text || '',
+            };
+            await env.IP_KV.put('CF_IPS_DATA', JSON.stringify(updated));
+            return jsonResponse(updated);
+        }
 
         if (body.delete_custom_provider_id !== undefined) {
             if (typeof body.delete_custom_provider_id !== 'string' || !providers.some(item => item.id === body.delete_custom_provider_id)) {

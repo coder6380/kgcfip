@@ -59,6 +59,23 @@ test('新增、重命名、删除服务商时保留其他分组和旧数据', as
     assert.deepEqual((await call(onRequestGet, kv)).data.custom_providers, []);
 });
 
+test('按传入 ID 顺序重排并拒绝缺失或重复 ID', async () => {
+    const providers = [
+        { id: 'first', name: '第一家', text: '', cidrs: [] },
+        { id: 'second', name: '第二家', text: '', cidrs: [] },
+        { id: 'third', name: '第三家', text: '', cidrs: [] },
+    ];
+    const kv = createKv({ ipv4_cidrs: [], cm_cidrs: [], etag: '', custom_providers: providers });
+    let result = await call(onRequestPatch, kv, { reorder_custom_provider_ids: ['third', 'first', 'second'] });
+    assert.equal(result.status, 200);
+    assert.deepEqual(result.data.custom_providers.map(item => item.id), ['third', 'first', 'second']);
+    result = await call(onRequestPatch, kv, { reorder_custom_provider_ids: ['third', 'first'] });
+    assert.equal(result.status, 400);
+    result = await call(onRequestPatch, kv, { reorder_custom_provider_ids: ['third', 'third', 'second'] });
+    assert.equal(result.status, 400);
+    assert.deepEqual((await call(onRequestGet, kv)).data.custom_providers.map(item => item.id), ['third', 'first', 'second']);
+});
+
 test('拒绝重复名称、无效网段并兼容旧版保存请求', async () => {
     const kv = createKv();
     let result = await call(onRequestPatch, kv, { custom_ipv4_cidr_text: '# 原有\n203.0.113.1' });
