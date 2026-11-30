@@ -186,8 +186,8 @@ export async function measureIpDownloadSpeed(
     return receivedBytes / 1_000_000 / elapsedSeconds;
 }
 
-/** Maximum timeout for browser latency requests. */
-export const BROWSER_LATENCY_TIMEOUT_MS = 3000;
+/** 浏览器单个目标延迟测试的总超时上限。 */
+export const BROWSER_LATENCY_TIMEOUT_MS = 1000;
 
 export interface IpLatencyMeasurement {
     latency: number;
@@ -207,6 +207,11 @@ export async function measureIpLatency(
     const abortFromCaller = () => controller.abort();
     signal?.addEventListener('abort', abortFromCaller, { once: true });
     if (signal?.aborted) controller.abort();
+    // 复测中 DNS、OPTIONS 预热和 GET 共用一个总时限，避免单个目标因重试拖延过久。
+    const overallTimeoutId = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+    }, timeout);
 
     try {
         let testIp = ip;
@@ -309,6 +314,7 @@ export async function measureIpLatency(
         const message = timedOut ? '连接超时' : error instanceof Error ? error.message : '测速失败';
         return { latency: -1, colo: message, error: message };
     } finally {
+        clearTimeout(overallTimeoutId);
         signal?.removeEventListener('abort', abortFromCaller);
     }
 }

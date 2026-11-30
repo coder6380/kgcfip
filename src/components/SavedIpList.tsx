@@ -44,6 +44,10 @@ export function SavedIpList() {
     const [loading, setLoading] = useState(false);
     const [selectedScenes, setSelectedScenes] = useState<Set<string>>(new Set());
     const [selectedItems, setSelectedItems] = useState<Set<string>>(new Set());
+    const [isLatencyFilterEnabled, setIsLatencyFilterEnabled] = useState(false);
+    const [latencyFilterValue, setLatencyFilterValue] = useState('300');
+    const [isDownloadSpeedFilterEnabled, setIsDownloadSpeedFilterEnabled] = useState(false);
+    const [minimumDownloadSpeed, setMinimumDownloadSpeed] = useState('5');
     const [downloadDuration, setDownloadDuration] = useState('3000');
     const [isDownloadTesting, setIsDownloadTesting] = useState(false);
     const [downloadProgress, setDownloadProgress] = useState({ completed: 0, total: 0, currentIp: '' });
@@ -98,9 +102,39 @@ export function SavedIpList() {
     }, []);
 
     const uniqueScenes = Array.from(new Set(items.map(i => i.sceneName))).sort();
-    const filteredItems = items.filter(i => selectedScenes.has(i.sceneName));
+    // 复测完成后优先使用最新测量值，使筛选条件与表格显示保持一致。
+    const latencyThreshold = Number(latencyFilterValue);
+    const isLatencyThresholdValid = latencyFilterValue.trim() !== ''
+        && Number.isFinite(latencyThreshold)
+        && latencyThreshold >= 0;
+    const minimumSpeed = Number(minimumDownloadSpeed);
+    const isMinimumSpeedValid = minimumDownloadSpeed.trim() !== ''
+        && Number.isFinite(minimumSpeed)
+        && minimumSpeed >= 0;
+    const filteredItems = items.filter(item => {
+        if (!selectedScenes.has(item.sceneName)) return false;
+        const key = getSavedResultKey(item);
+        const latencyMeasurement = latencyMeasurements[key];
+        const latency = latencyMeasurement?.status === 'done'
+            ? latencyMeasurement.latency ?? -1
+            : item.latency;
+        if (isLatencyFilterEnabled
+            && (!isLatencyThresholdValid || latency < 0 || latency > latencyThreshold)) return false;
+
+        const speedMeasurement = downloadMeasurements[key];
+        const speed = speedMeasurement?.status === 'done'
+            ? speedMeasurement.speed
+            : speedMeasurement || item.downloadSpeedError
+                ? undefined
+                : item.downloadSpeedMBps;
+        if (isDownloadSpeedFilterEnabled
+            && (!isMinimumSpeedValid || typeof speed !== 'number' || speed < minimumSpeed)) return false;
+        return true;
+    });
     const filteredItemsSorted = [...filteredItems].sort((a, b) => {
-        return a.latency - b.latency;
+        const latencyA = latencyMeasurements[getSavedResultKey(a)]?.latency ?? a.latency;
+        const latencyB = latencyMeasurements[getSavedResultKey(b)]?.latency ?? b.latency;
+        return latencyA - latencyB;
     });
     const selectedTestItems = filteredItemsSorted.filter(item => selectedItems.has(getSavedResultKey(item)));
     const testTargets = selectedTestItems.length > 0 ? selectedTestItems : filteredItemsSorted;
@@ -525,7 +559,7 @@ export function SavedIpList() {
                 <div className="flex items-center justify-between flex-wrap gap-4">
                     <div className="flex items-center gap-3">
                         <ListChecks className="w-7 h-7 text-green-500" />
-                        <h2 className="text-2xl font-semibold text-gray-700 dark:text-gray-200">已保存的 IP/域名 列表</h2>
+                        <h2 className="text-2xl font-semibold text-gray-700 dark:text-gray-200">已保存列表</h2>
                         <span className="px-2.5 py-0.5 bg-green-100 text-green-800 text-sm font-semibold rounded-full dark:bg-green-900 dark:text-green-300">{items.length} 个IP/域名</span>
                     </div>
                     <div className="flex items-center gap-4">
@@ -586,6 +620,56 @@ export function SavedIpList() {
                             </button>
                         </div>
                 </div>
+            </div>
+
+            <div className="mb-4 flex flex-wrap items-center gap-4 rounded-lg bg-gray-50 p-3 dark:bg-gray-700">
+                <div className="flex flex-wrap items-center gap-2">
+                    <input
+                        id="saved-latency-filter-enable"
+                        type="checkbox"
+                        checked={isLatencyFilterEnabled}
+                        onChange={event => setIsLatencyFilterEnabled(event.target.checked)}
+                        disabled={isAnyTesting}
+                        className="h-4 w-4 rounded border-gray-300 text-purple-600 focus:ring-purple-500"
+                    />
+                    <label htmlFor="saved-latency-filter-enable" className="cursor-pointer select-none text-sm text-gray-600 dark:text-gray-300">延迟 ≤</label>
+                    <input
+                        id="saved-latency-filter-value"
+                        type="number"
+                        min="0"
+                        step="1"
+                        value={latencyFilterValue}
+                        onChange={event => setLatencyFilterValue(event.target.value)}
+                        disabled={!isLatencyFilterEnabled || isAnyTesting}
+                        className="w-24 rounded-md border p-1.5 text-sm dark:border-gray-500 dark:bg-gray-600 dark:text-white disabled:bg-gray-200 dark:disabled:bg-gray-800"
+                    />
+                    <span className="text-sm text-gray-600 dark:text-gray-300">ms</span>
+                    {isLatencyFilterEnabled && !isLatencyThresholdValid && <span className="text-xs text-red-500">请输入不小于 0 的延迟</span>}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                    <input
+                        id="saved-speed-filter-enable"
+                        type="checkbox"
+                        checked={isDownloadSpeedFilterEnabled}
+                        onChange={event => setIsDownloadSpeedFilterEnabled(event.target.checked)}
+                        disabled={isAnyTesting}
+                        className="h-4 w-4 rounded border-gray-300 text-purple-600 focus:ring-purple-500"
+                    />
+                    <label htmlFor="saved-speed-filter-enable" className="cursor-pointer select-none text-sm text-gray-600 dark:text-gray-300">带宽 ≥</label>
+                    <input
+                        id="saved-speed-filter-value"
+                        type="number"
+                        min="0"
+                        step="0.1"
+                        value={minimumDownloadSpeed}
+                        onChange={event => setMinimumDownloadSpeed(event.target.value)}
+                        disabled={!isDownloadSpeedFilterEnabled || isAnyTesting}
+                        className="w-24 rounded-md border p-1.5 text-sm dark:border-gray-500 dark:bg-gray-600 dark:text-white disabled:bg-gray-200 dark:disabled:bg-gray-800"
+                    />
+                    <span className="text-sm text-gray-600 dark:text-gray-300">MB/s</span>
+                    {isDownloadSpeedFilterEnabled && !isMinimumSpeedValid && <span className="text-xs text-red-500">请输入不小于 0 的速度</span>}
+                </div>
+                <span className="ml-auto text-xs text-gray-500 dark:text-gray-400">筛选结果 {filteredItems.length} 条</span>
             </div>
 
             <div className="mb-4 space-y-2">

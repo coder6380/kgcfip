@@ -1,5 +1,6 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { CloudflareIps, getThirdPartySourceList, getThirdPartySourceIps } from '../api';
+import { getCustomIpProviders } from '../utils/customIpProviders';
 
 type SourceRowStatus = 'pending' | 'loading' | 'done' | 'error';
 type ScanOutcomeKind = 'success' | 'incomplete' | 'stopped' | 'error';
@@ -85,12 +86,15 @@ const REGION_GROUPS = (() => {
 export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScannerConfigAndControlProps) {
     const [count, setCount] = useState<string>('50');
     const [threads, setThreads] = useState<string>('16');
-    const [latencyLimit, setLatencyLimit] = useState<string>('1000');
+    const [latencyLimit, setLatencyLimit] = useState<string>('500');
     const [countError, setCountError] = useState<string>('');
     const [threadsError, setThreadsError] = useState<string>('');
     const [latencyLimitError, setLatencyLimitError] = useState<string>('');
     const [selectedPort, setSelectedPort] = useState<number | 'random'>('random');
     const [ipSource, setIpSource] = useState<ScannerIpSource>('cf');
+    const [selectedProviderId, setSelectedProviderId] = useState('');
+    const customProviders = getCustomIpProviders(cfIps);
+    const selectedProvider = customProviders.find(provider => provider.id === selectedProviderId);
     const [selectedColos, setSelectedColos] = useState<Set<string>>(new Set());
     const [activeScanColos, setActiveScanColos] = useState<Set<string>>(new Set());
     const [isRegionPickerOpen, setIsRegionPickerOpen] = useState(false);
@@ -170,7 +174,7 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScann
         try {
             // 从同步到的 Cloudflare IP 段中随机取样例 IP（10 个）用于自检，避免依赖写死地址
             const cidrs = ipSource === 'custom'
-                ? cfIps?.custom_ipv4_cidrs || []
+                ? selectedProvider?.cidrs || []
                 : ipSource === 'cm'
                     ? cfIps?.cm_cidrs || []
                     : cfIps?.ipv4_cidrs || [];
@@ -182,7 +186,7 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScann
         } finally {
             setBrowserChecking(false);
         }
-    }, [cfIps, ipSource]);
+    }, [cfIps, ipSource, selectedProviderId]);
 
     // 进入「浏览器测速」Tab 时做一次自检
     useEffect(() => {
@@ -440,11 +444,11 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScann
             ? (cfIps?.ipv4_cidrs?.length ? cfIps.ipv4_cidrs : (CF_CIDR_LIST || []))
             : ipSource === 'cm'
                 ? (cfIps?.cm_cidrs?.length ? cfIps.cm_cidrs : (CF_CIDR_LIST || []))
-                : (cfIps?.custom_ipv4_cidrs || []);
+                : (selectedProvider?.cidrs || []);
 
         if (!cidrsToUse || cidrsToUse.length === 0) {
             showToast(ipSource === 'custom'
-                ? '还没有自定义 IP 段，请先到上方 IP 段中添加。'
+                ? '请选择已添加网段的自定义服务商；若服务商已删除，请重新选择。'
                 : '未找到Cloudflare IP段数据，请先点击上方的"同步IP段"按钮进行同步。', 'error');
             return null;
         }
@@ -795,15 +799,24 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScann
                     <label htmlFor="ip-source" className="block text-gray-700 dark:text-gray-300 text-sm font-bold mb-1">IP来源:</label>
                     <select
                         id="ip-source"
-                        value={ipSource}
-                        onChange={(e) => setIpSource(e.target.value as ScannerIpSource)}
+                        value={ipSource === 'custom' ? `provider:${selectedProviderId}` : ipSource}
+                        onChange={(e) => {
+                            const value = e.target.value;
+                            if (value.startsWith('provider:')) {
+                                setSelectedProviderId(value.slice(9));
+                                setIpSource('custom');
+                            } else {
+                                setIpSource(value as ScannerIpSource);
+                            }
+                        }}
                         className="shadow appearance-none border rounded w-full py-2 px-3 text-gray-700 dark:text-white dark:bg-gray-700 dark:border-gray-600 leading-tight focus:outline-none focus:shadow-outline disabled:opacity-50"
                         disabled={isScanning || isPreparing}
                     >
                         <option value="cf">CF官方IP</option>
                         <option value="cm">CM整理IP</option>
-                        <option value="custom">自定义IP段</option>
-                        <option value="third">第三方IP/域名源</option>
+                        {ipSource === 'custom' && !selectedProvider && <option value={`provider:${selectedProviderId}`} disabled>服务商已删除，请重新选择</option>}
+                        {customProviders.map(provider => <option key={provider.id} value={`provider:${provider.id}`}>{provider.name}</option>)}
+                        <option value="third">自定义</option>
                     </select>
                 </div>
                 <div>

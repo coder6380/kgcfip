@@ -1,10 +1,13 @@
 import { ScanResult } from '../utils/scanner';
+import type { CustomIpProvider } from '../utils/customIpProviders';
 
 export interface CloudflareIps {
     ipv4_cidrs: string[];
     cm_cidrs: string[];
     custom_ipv4_cidrs?: string[];
     custom_ipv4_cidr_text?: string;
+    /** 按服务商组织的自定义网段。 */
+    custom_providers?: CustomIpProvider[];
     etag?: string;
 }
 
@@ -106,11 +109,32 @@ export async function syncCloudflareIps(): Promise<CloudflareIps> {
     return handleResponse<CloudflareIps>(response);
 }
 
-export async function saveCustomIpCidrs(cidrs: string[], sourceText?: string): Promise<CloudflareIps> {
+/**
+ * 创建或更新一个自定义服务商。
+ *
+ * @param provider 要保存的服务商及其原始网段文本。
+ * @returns 更新后的网段数据。
+ */
+export async function saveCustomIpProvider(provider: CustomIpProvider): Promise<CloudflareIps> {
     const response = await authedFetch('/api/cf_ips', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ custom_ipv4_cidrs: cidrs, custom_ipv4_cidr_text: sourceText }),
+        body: JSON.stringify({ custom_provider: provider }),
+    });
+    return handleResponse<CloudflareIps>(response);
+}
+
+/**
+ * 删除一个自定义服务商。
+ *
+ * @param id 要删除的服务商标识。
+ * @returns 更新后的网段数据。
+ */
+export async function deleteCustomIpProvider(id: string): Promise<CloudflareIps> {
+    const response = await authedFetch('/api/cf_ips', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ delete_custom_provider_id: id }),
     });
     return handleResponse<CloudflareIps>(response);
 }

@@ -1,4 +1,5 @@
 import { normalizeIpv4Cidr, parseIpv4CidrList } from '../../src/utils/ipRange.ts';
+import { getCustomIpProviders, LEGACY_CUSTOM_PROVIDER_ID, type CustomIpProvider } from '../../src/utils/customIpProviders.ts';
 
 interface Env {
     IP_KV: KVNamespace;
@@ -21,6 +22,8 @@ interface StoredCloudflareIPs {
     cm_cidrs: string[];
     custom_ipv4_cidrs?: string[];
     custom_ipv4_cidr_text?: string;
+    /** 新版自定义服务商分组。 */
+    custom_providers?: CustomIpProvider[];
     etag: string;
 }
 
@@ -40,6 +43,7 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
             ...cached,
             custom_ipv4_cidrs: cached.custom_ipv4_cidrs || [],
             custom_ipv4_cidr_text: cached.custom_ipv4_cidr_text ?? (cached.custom_ipv4_cidrs || []).join('\n'),
+            custom_providers: getCustomIpProviders(cached),
         } : null);
     } catch (e) {
         return jsonResponse({ message: (e as Error).message }, 500);
@@ -77,6 +81,7 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
                 cm_cidrs: cmCidrs,
                 custom_ipv4_cidrs: cached?.custom_ipv4_cidrs || [],
                 custom_ipv4_cidr_text: cached?.custom_ipv4_cidr_text ?? (cached?.custom_ipv4_cidrs || []).join('\n'),
+                custom_providers: getCustomIpProviders(cached),
                 etag: data.result.etag
             };
             await env.IP_KV.put("CF_IPS_DATA", JSON.stringify(result));
@@ -91,11 +96,54 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
 export const onRequestPatch: PagesFunction<Env> = async (context) => {
     const { request, env } = context;
     try {
-        const body = await request.json() as { custom_ipv4_cidrs?: unknown; custom_ipv4_cidr_text?: unknown };
+        const body = await request.json() as {
+            custom_ipv4_cidrs?: unknown;
+            custom_ipv4_cidr_text?: unknown;
+            custom_provider?: unknown;
+            delete_custom_provider_id?: unknown;
+        };
+        const cached = await env.IP_KV.get<StoredCloudflareIPs>('CF_IPS_DATA', 'json');
+        const providers = getCustomIpProviders(cached);
+
+        if (body.delete_custom_provider_id !== undefined) {
+            if (typeof body.delete_custom_provider_id !== 'string' || !providers.some(item => item.id === body.delete_custom_provider_id)) {
+                return jsonResponse({ message: '自定义服务商不存在' }, 400);
+            }
+            const remaining = providers.filter(item => item.id !== body.delete_custom_provider_id);
+            const legacy = remaining.find(item => item.id === LEGACY_CUSTOM_PROVIDER_ID);
+            const updated: StoredCloudflareIPs = {
+                ipv4_cidrs: cached?.ipv4_cidrs || [], cm_cidrs: cached?.cm_cidrs || [], etag: cached?.etag || '',
+                custom_providers: remaining,
+                custom_ipv4_cidrs: legacy?.cidrs || [], custom_ipv4_cidr_text: legacy?.text || '',
+            };
+            await env.IP_KV.put('CF_IPS_DATA', JSON.stringify(updated));
+            return jsonResponse(updated);
+        }
+
+        let providerId = LEGACY_CUSTOM_PROVIDER_ID;
+        let providerName = providers.find(item => item.id === providerId)?.name || '自定义';
         let normalized: string[];
         let sourceText: string;
 
-        if (body.custom_ipv4_cidr_text !== undefined) {
+        if (body.custom_provider !== undefined) {
+            if (!body.custom_provider || typeof body.custom_provider !== 'object') {
+                return jsonResponse({ message: '自定义服务商格式无效' }, 400);
+            }
+            const provider = body.custom_provider as Record<string, unknown>;
+            if (typeof provider.id !== 'string' || !/^[a-zA-Z0-9-]{1,80}$/.test(provider.id)
+                || typeof provider.name !== 'string' || !provider.name.trim() || provider.name.trim().length > 50
+                || typeof provider.text !== 'string' || provider.text.length > 100_000) {
+                return jsonResponse({ message: '服务商名称、标识或网段文本无效' }, 400);
+            }
+            providerId = provider.id;
+            providerName = provider.name.trim();
+            sourceText = provider.text;
+            const parsed = parseIpv4CidrList(sourceText);
+            if (parsed.invalidEntries.length > 0) {
+                return jsonResponse({ message: `无效的 IPv4/CIDR: ${parsed.invalidEntries[0]}` }, 400);
+            }
+            normalized = parsed.cidrs;
+        } else if (body.custom_ipv4_cidr_text !== undefined) {
             if (typeof body.custom_ipv4_cidr_text !== 'string' || body.custom_ipv4_cidr_text.length > 100_000) {
                 return jsonResponse({ message: '自定义网段文本无效或超过长度限制' }, 400);
             }
@@ -125,13 +173,22 @@ export const onRequestPatch: PagesFunction<Env> = async (context) => {
             return jsonResponse({ message: '自定义网段最多保存 500 段' }, 400);
         }
 
-        const cached = await env.IP_KV.get<StoredCloudflareIPs>('CF_IPS_DATA', 'json');
+        if (providers.some(item => item.id !== providerId && item.name.toLocaleLowerCase() === providerName.toLocaleLowerCase())) {
+            return jsonResponse({ message: '服务商名称已存在' }, 400);
+        }
+        const provider: CustomIpProvider = { id: providerId, name: providerName, cidrs: normalized, text: sourceText };
+        const index = providers.findIndex(item => item.id === providerId);
+        if (index === -1) providers.push(provider);
+        else providers[index] = provider;
+        const legacy = providers.find(item => item.id === LEGACY_CUSTOM_PROVIDER_ID);
+        // 同步旧字段，避免旧客户端误读其他服务商的网段。
         const updated: StoredCloudflareIPs = {
             ipv4_cidrs: cached?.ipv4_cidrs || [],
             cm_cidrs: cached?.cm_cidrs || [],
             etag: cached?.etag || '',
-            custom_ipv4_cidrs: normalized,
-            custom_ipv4_cidr_text: sourceText,
+            custom_providers: providers,
+            custom_ipv4_cidrs: legacy?.cidrs || [],
+            custom_ipv4_cidr_text: legacy?.text || '',
         };
         await env.IP_KV.put('CF_IPS_DATA', JSON.stringify(updated));
         return jsonResponse(updated);
