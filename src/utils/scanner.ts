@@ -186,8 +186,11 @@ export async function measureIpDownloadSpeed(
     return receivedBytes / 1_000_000 / elapsedSeconds;
 }
 
-/** 浏览器单个目标延迟测试的总超时上限。 */
-export const BROWSER_LATENCY_TIMEOUT_MS = 1000;
+/** 主扫描允许设置的最大延迟限制（毫秒），不包含连接预热耗时。 */
+export const MAX_SCAN_LATENCY_MS = 3000;
+
+/** 列表手动复测单个目标的总时限（毫秒），包含解析、预热和正式请求。 */
+const RETEST_TIMEOUT_MS = 1000;
 
 export interface IpLatencyMeasurement {
     latency: number;
@@ -195,23 +198,45 @@ export interface IpLatencyMeasurement {
     error?: string;
 }
 
-/** Measure one HTTPS request to the target and stop timing when response headers arrive. */
-export async function measureIpLatency(
+/**
+ * 手动复测列表中的单个目标，从解析到读取响应共用一秒预算。
+ *
+ * @param ip 目标 IP 或域名。
+ * @param port 目标 HTTPS 端口。
+ * @param signal 停止本轮复测的可选信号。
+ * @returns 正式请求的延迟及机房；失败或取消时返回错误原因。
+ */
+export function measureIpLatency(ip: string, port: number, signal?: AbortSignal): Promise<IpLatencyMeasurement> {
+    return measureLatency(ip, port, RETEST_TIMEOUT_MS, signal, RETEST_TIMEOUT_MS);
+}
+
+/**
+ * 预热 HTTPS 连接后测量 GET 响应头延迟；主扫描的各阶段独立计时。
+ *
+ * @param ip 目标 IP 或域名。
+ * @param port 目标 HTTPS 端口。
+ * @param timeout 正式请求的时限（毫秒），每次预热最多使用其两倍。
+ * @param signal 调用方用于停止测速的可选信号。
+ * @param overallTimeoutMs 可选的全流程总时限（毫秒）；仅用于列表复测。
+ * @returns 正式请求的延迟及机房；失败或取消时返回错误原因。
+ */
+async function measureLatency(
     ip: string,
     port: number,
-    timeout = BROWSER_LATENCY_TIMEOUT_MS,
+    timeout: number,
     signal?: AbortSignal,
+    overallTimeoutMs?: number,
 ): Promise<IpLatencyMeasurement> {
     const controller = new AbortController();
     let timedOut = false;
     const abortFromCaller = () => controller.abort();
     signal?.addEventListener('abort', abortFromCaller, { once: true });
     if (signal?.aborted) controller.abort();
-    // 复测中 DNS、OPTIONS 预热和 GET 共用一个总时限，避免单个目标因重试拖延过久。
-    const overallTimeoutId = setTimeout(() => {
+    // 主扫描不能让预热消耗正式测量的时间；只有复测才限制整次操作时长。
+    const overallTimeoutId = overallTimeoutMs === undefined ? undefined : setTimeout(() => {
         timedOut = true;
         controller.abort();
-    }, timeout);
+    }, overallTimeoutMs);
 
     try {
         let testIp = ip;
@@ -525,7 +550,7 @@ export class BatchScanner {
     public async run() {
         const finalResults: ScanResult[] = [];
         let availableCount = 0;
-        const requestTimeout = Math.max(1, Math.min(this.latencyLimit, BROWSER_LATENCY_TIMEOUT_MS));
+        const requestTimeout = Math.max(1, Math.min(this.latencyLimit, MAX_SCAN_LATENCY_MS));
 
         const worker = async () => {
             while (true) {
@@ -567,7 +592,7 @@ export class BatchScanner {
                     testHost = resolved;
                 }
 
-                const { latency, colo, error } = await measureIpLatency(
+                const { latency, colo, error } = await measureLatency(
                     testHost,
                     port,
                     requestTimeout,

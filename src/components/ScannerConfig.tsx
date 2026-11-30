@@ -27,7 +27,7 @@ import {
     generateRandomIps,
     createRandomIpv4CandidatePool,
     BatchScanner,
-    BROWSER_LATENCY_TIMEOUT_MS,
+    MAX_SCAN_LATENCY_MS,
     ScanResult,
     type ScanCandidateSource,
     CF_CIDR_LIST,
@@ -282,8 +282,8 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScann
         } else {
             setThreadsError('');
         }
-        if (!/^\d+$/.test(latencyLimitTrim) || parseInt(latencyLimitTrim, 10) < 1 || parseInt(latencyLimitTrim, 10) > BROWSER_LATENCY_TIMEOUT_MS) {
-            setLatencyLimitError(`请输入 1 到 ${BROWSER_LATENCY_TIMEOUT_MS} 之间的整数`);
+        if (!/^\d+$/.test(latencyLimitTrim) || parseInt(latencyLimitTrim, 10) < 1 || parseInt(latencyLimitTrim, 10) > MAX_SCAN_LATENCY_MS) {
+            setLatencyLimitError(`请输入 1 到 ${MAX_SCAN_LATENCY_MS} 之间的整数`);
             hasError = true;
         } else {
             setLatencyLimitError('');
@@ -870,8 +870,8 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScann
                         onChange={(e) => {
                             const value = e.target.value;
                             setLatencyLimit(
-                                /^\d+$/.test(value) && Number(value) > BROWSER_LATENCY_TIMEOUT_MS
-                                    ? String(BROWSER_LATENCY_TIMEOUT_MS)
+                                /^\d+$/.test(value) && Number(value) > MAX_SCAN_LATENCY_MS
+                                    ? String(MAX_SCAN_LATENCY_MS)
                                     : value
                             );
                             if (latencyLimitError) setLatencyLimitError('');

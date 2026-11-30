@@ -2,7 +2,6 @@ import { useState, useEffect, useRef } from 'react';
 import { saveResults, getScenes } from '../api';
 import {
   ScanResult,
-  BROWSER_LATENCY_TIMEOUT_MS,
   getLatencyColor,
   measureIpDownloadSpeed,
   measureIpLatency,
@@ -394,7 +393,6 @@ export function ScannerResults({ scanResults, onSaveSuccess }: IpScannerResultsA
                         const measurement = await measureIpLatency(
                             result.ip,
                             result.port,
-                            BROWSER_LATENCY_TIMEOUT_MS,
                             controller.signal,
                         );
                         if (controller.signal.aborted) return;

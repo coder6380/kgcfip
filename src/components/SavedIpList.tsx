@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
 import { getScenes, getSceneResults, saveResults } from '../api';
-import { BROWSER_LATENCY_TIMEOUT_MS, getLatencyColor, measureIpDownloadSpeed, measureIpLatency, ScanResult } from '../utils/scanner';
+import { getLatencyColor, measureIpDownloadSpeed, measureIpLatency, ScanResult } from '../utils/scanner';
 import { getColoName } from '../utils/colo';
 import { useToast } from './Toast';
 import { useConfirm } from './ConfirmDialog'; // Import Trash2 and RotateCw
@@ -305,7 +305,6 @@ export function SavedIpList() {
                         const measurement = await measureIpLatency(
                             item.ip,
                             item.port,
-                            BROWSER_LATENCY_TIMEOUT_MS,
                             controller.signal,
                         );
                         if (controller.signal.aborted) return;
