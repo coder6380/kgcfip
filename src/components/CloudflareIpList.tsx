@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { CloudflareIps, deleteCustomIpProvider, getCloudflareIps, reorderCustomIpProviders, saveCustomIpProvider, syncCloudflareIps } from '../api';
-import { ChevronDown, Cloud, GripVertical, Plus, RotateCw, Save } from 'lucide-react';
+import { ChevronDown, Cloud, GripVertical, Plus, RotateCw, Save, Search } from 'lucide-react';
 import { getCustomIpProviders, type CustomIpProvider } from '../utils/customIpProviders';
 import { parseIpv4CidrList } from '../utils/ipRange';
 import { toggleLineComments } from '../utils/textEditor';
@@ -16,6 +16,9 @@ interface ProviderDraft {
     name: string;
     text: string;
 }
+
+/** 自定义服务商列表每页最多渲染数量，避免数百条时页面过长。 */
+const PROVIDERS_PER_PAGE = 20;
 
 /**
  * 以统一列表管理只读官方网段和可编辑的自定义服务商网段。
@@ -36,6 +39,9 @@ export function CloudflareIpList({ onDataLoaded }: CloudflareIpListProps) {
     const [drafts, setDrafts] = useState<Record<string, ProviderDraft>>({});
     const [newName, setNewName] = useState('');
     const [showAddProvider, setShowAddProvider] = useState(false);
+    const [providerSearch, setProviderSearch] = useState('');
+    const [providerPage, setProviderPage] = useState(1);
+    const [providerPageSize, setProviderPageSize] = useState(10);
     const { showToast } = useToast();
     const { confirm } = useConfirm();
     const providers = getCustomIpProviders(cfIps);
@@ -111,8 +117,10 @@ export function CloudflareIpList({ onDataLoaded }: CloudflareIpListProps) {
         if (!await persistProvider(provider)) return;
         setNewName('');
         setShowAddProvider(false);
+        setProviderSearch('');
         setSelectedProviderId(provider.id);
         setEditingProviderId(provider.id);
+        setProviderPage(Math.ceil((providers.length + 1) / providerPageSize));
         setExpandedItems(current => new Set(current).add(`provider:${provider.id}`));
         showToast('服务商已添加，请填写并保存网段', 'success');
     };
@@ -236,6 +244,13 @@ export function CloudflareIpList({ onDataLoaded }: CloudflareIpListProps) {
         { id: 'cf', name: 'CF 官方', cidrs: cfIps?.ipv4_cidrs || [] },
         { id: 'cm', name: 'CM 整理', cidrs: cfIps?.cm_cidrs || [] },
     ];
+    const normalizedProviderSearch = providerSearch.trim().toLocaleLowerCase();
+    const filteredProviders = normalizedProviderSearch
+        ? providers.filter(provider => provider.name.toLocaleLowerCase().includes(normalizedProviderSearch))
+        : providers;
+    const providerPageCount = Math.max(1, Math.ceil(filteredProviders.length / providerPageSize));
+    const visibleProviderPage = Math.min(providerPage, providerPageCount);
+    const visibleProviders = filteredProviders.slice((visibleProviderPage - 1) * providerPageSize, visibleProviderPage * providerPageSize);
 
     return (
         <section className="mb-6 rounded-lg border border-gray-200 bg-white p-5 shadow-sm dark:border-gray-700 dark:bg-gray-800 sm:p-6">
@@ -250,6 +265,7 @@ export function CloudflareIpList({ onDataLoaded }: CloudflareIpListProps) {
             </header>
 
             <div className="mt-5 overflow-hidden rounded-lg border border-gray-200 dark:border-gray-700">
+                <div className="border-b border-gray-200 bg-gray-50 px-3 py-2 text-xs text-gray-500 dark:border-gray-700 dark:bg-gray-700/40 dark:text-gray-400">官方网段固定置顶；自定义服务商可搜索并拖动排序。</div>
                 {defaultSources.map(source => {
                     const isExpanded = expandedItems.has(source.id);
                     return <div key={source.id} className="border-b border-gray-200 last:border-b-0 dark:border-gray-700">
@@ -268,7 +284,7 @@ export function CloudflareIpList({ onDataLoaded }: CloudflareIpListProps) {
                 <div className="border-b border-gray-200 dark:border-gray-700">
                     <div className="flex items-center gap-3 bg-gray-50 px-3 py-2.5 dark:bg-gray-700/40">
                         <span className="min-w-0 flex-1 text-sm font-semibold text-gray-800 dark:text-gray-100">自定义服务商</span>
-                        <span className="text-xs tabular-nums text-gray-500 dark:text-gray-400">{providers.length} 家</span>
+                        <span className="text-xs tabular-nums text-gray-500 dark:text-gray-400">共 {providers.length} 家{normalizedProviderSearch ? ` · 筛选出 ${filteredProviders.length} 家` : ''}</span>
                         <button type="button" onClick={() => setShowAddProvider(current => !current)} disabled={busy} className="inline-flex items-center gap-1.5 rounded-md border border-sky-600 px-2.5 py-1.5 text-xs font-medium text-sky-700 transition-colors hover:bg-sky-50 disabled:opacity-50 dark:border-sky-400 dark:text-sky-300 dark:hover:bg-sky-900/30"><Plus className="h-3.5 w-3.5" />添加服务商</button>
                     </div>
 
@@ -279,7 +295,18 @@ export function CloudflareIpList({ onDataLoaded }: CloudflareIpListProps) {
                         <button type="button" onClick={() => { setShowAddProvider(false); setNewName(''); }} disabled={busy} className="rounded-md px-3 py-2 text-sm text-gray-600 hover:bg-white/70 disabled:opacity-50 dark:text-gray-300 dark:hover:bg-gray-700">取消</button>
                     </form>}
 
-                    {providers.length === 0 && !showAddProvider ? <p className="px-3 py-6 text-center text-sm text-gray-500 dark:text-gray-400">还没有自定义服务商，可点击“添加服务商”创建。</p> : providers.map(provider => {
+                    {providers.length > 0 && <div className="flex flex-wrap items-center gap-3 border-b border-gray-100 px-3 py-2 dark:border-gray-700">
+                        <div className="relative min-w-48 flex-1">
+                            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
+                            <input type="search" value={providerSearch} onChange={event => { setProviderSearch(event.target.value); setProviderPage(1); }} placeholder="搜索服务商名称…" aria-label="搜索自定义服务商" className="w-full rounded-md border border-gray-200 bg-white py-2 pl-9 pr-3 text-sm text-gray-800 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-500/20 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-100" />
+                        </div>
+                        {providers.length > PROVIDERS_PER_PAGE && <label className="flex items-center gap-1.5 text-xs text-gray-500 dark:text-gray-400">每页
+                            <select value={providerPageSize} onChange={event => { setProviderPageSize(Number(event.target.value)); setProviderPage(1); }} className="rounded border border-gray-200 bg-white px-1.5 py-1 text-xs text-gray-700 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-200">
+                                <option value={10}>10</option><option value={20}>20</option><option value={50}>50</option><option value={100}>100</option>
+                            </select>家
+                        </label>}
+                    </div>}
+                    {providers.length === 0 && !showAddProvider ? <p className="px-3 py-6 text-center text-sm text-gray-500 dark:text-gray-400">还没有自定义服务商，可点击“添加服务商”创建。</p> : filteredProviders.length === 0 && providers.length > 0 ? <p className="px-3 py-6 text-center text-sm text-gray-500 dark:text-gray-400">没有匹配“{providerSearch}”的服务商。</p> : visibleProviders.map(provider => {
                         const itemId = `provider:${provider.id}`;
                         const isExpanded = expandedItems.has(itemId);
                         const isEditing = editingProviderId === provider.id;
@@ -323,6 +350,14 @@ export function CloudflareIpList({ onDataLoaded }: CloudflareIpListProps) {
                             </div>}
                         </div>;
                     })}
+                    {filteredProviders.length > PROVIDERS_PER_PAGE && <div className="flex flex-wrap items-center justify-between gap-3 border-t border-gray-200 px-3 py-3 dark:border-gray-700">
+                        <span className="text-xs text-gray-500 dark:text-gray-400">显示 {(visibleProviderPage - 1) * providerPageSize + 1}–{Math.min(visibleProviderPage * providerPageSize, filteredProviders.length)} / {filteredProviders.length} 家</span>
+                        <div className="flex items-center gap-2">
+                            <button type="button" onClick={() => setProviderPage(page => Math.max(1, page - 1))} disabled={providerPage <= 1 || busy} className="rounded-md border border-gray-300 px-3 py-1.5 text-xs text-gray-700 disabled:cursor-not-allowed disabled:opacity-40 dark:border-gray-600 dark:text-gray-200">上一页</button>
+                            <span className="min-w-16 text-center text-xs text-gray-500 dark:text-gray-400">{visibleProviderPage} / {providerPageCount}</span>
+                            <button type="button" onClick={() => setProviderPage(page => Math.min(providerPageCount, page + 1))} disabled={providerPage >= providerPageCount || busy} className="rounded-md border border-gray-300 px-3 py-1.5 text-xs text-gray-700 disabled:cursor-not-allowed disabled:opacity-40 dark:border-gray-600 dark:text-gray-200">下一页</button>
+                        </div>
+                    </div>}
                 </div>
             </div>
         </section>
