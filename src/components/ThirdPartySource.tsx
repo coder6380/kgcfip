@@ -6,7 +6,20 @@ import { toggleLineComments } from '../utils/textEditor';
 
 const LINE_HEIGHT = 24;
 
-export function ThirdPartySource() {
+interface ThirdPartySourceProps {
+    /** 紧凑模式用于在测速来源旁直接展示编辑框。 */
+    compact?: boolean;
+    /** 隐藏时仍保持组件挂载，避免切换来源丢失未保存输入。 */
+    hidden?: boolean;
+}
+
+/**
+ * 编辑用于测速的第三方 IP、域名或订阅地址。
+ *
+ * @param props 编辑器布局和显示状态。
+ * @returns 第三方源编辑区域。
+ */
+export function ThirdPartySource({ compact = false, hidden = false }: ThirdPartySourceProps) {
     const [urls, setUrls] = useState('');
     const [loading, setLoading] = useState(false);
     const [isSaving, setIsSaving] = useState(false);
@@ -68,22 +81,22 @@ export function ThirdPartySource() {
     const lineCount = Math.max(urls.split('\n').length, 1);
 
     return (
-        <div className="bg-white dark:bg-gray-800 shadow-md rounded-lg p-6 mb-8">
-            <div className="flex items-center justify-between gap-4 mb-4">
-                <div className="flex items-center gap-3">
-                    <Globe className="w-7 h-7 text-indigo-500" />
-                    <h2 className="text-2xl font-semibold text-gray-700 dark:text-gray-200">第三方 IP/域名 源</h2>
+        <div className={`${hidden ? 'hidden' : ''} ${compact ? 'rounded-md border border-indigo-200 bg-indigo-50/70 p-3 dark:border-indigo-900 dark:bg-indigo-900/10' : 'mb-8 rounded-lg bg-white p-6 shadow-md dark:bg-gray-800'}`}>
+            <div className={`flex items-center justify-between gap-4 ${compact ? 'mb-2' : 'mb-4'}`}>
+                <div className="flex items-center gap-2">
+                    <Globe className={`${compact ? 'h-5 w-5' : 'h-7 w-7'} text-indigo-500`} />
+                    <h2 className={`${compact ? 'text-sm font-semibold' : 'text-2xl font-semibold'} text-gray-700 dark:text-gray-200`}>第三方 IP/域名 源</h2>
                 </div>
                 <button
-                    onClick={handleSave}
+                    onClick={() => void handleSave()}
                     disabled={isSaving || loading}
-                    className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-indigo-600 bg-indigo-100 rounded-full hover:bg-indigo-200 dark:bg-indigo-900/50 dark:text-indigo-300 dark:hover:bg-indigo-800/50 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                    className="flex items-center gap-1.5 rounded-full bg-indigo-100 px-3 py-1.5 text-xs font-medium text-indigo-600 transition-colors hover:bg-indigo-200 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-indigo-900/50 dark:text-indigo-300 dark:hover:bg-indigo-800/50"
                 >
-                    <Save className="w-3.5 h-3.5" />
+                    <Save className="h-3.5 w-3.5" />
                     {isSaving ? '保存中...' : '保存'}
                 </button>
             </div>
-            <div className="line-editor flex rounded-md border dark:border-gray-600 overflow-hidden font-mono text-sm" style={{ height: 10 * LINE_HEIGHT + 8 }}>
+            <div className="line-editor flex overflow-hidden rounded-md border font-mono text-sm dark:border-gray-600" style={{ height: compact ? 6 * LINE_HEIGHT + 8 : 10 * LINE_HEIGHT + 8 }}>
                 <div
                     className="gutter flex-none select-none text-right text-gray-400 dark:text-gray-500 bg-gray-50 dark:bg-gray-900/40 border-r dark:border-gray-600 pb-2 px-2 overflow-hidden"
                     aria-hidden

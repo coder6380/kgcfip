@@ -1,5 +1,6 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { CloudflareIps, getThirdPartySourceList, getThirdPartySourceIps } from '../api';
+import { ThirdPartySource } from './ThirdPartySource';
 import { getCustomIpProviders } from '../utils/customIpProviders';
 
 type SourceRowStatus = 'pending' | 'loading' | 'done' | 'error';
@@ -816,7 +817,7 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScann
                         <option value="cm">CM整理IP</option>
                         {ipSource === 'custom' && !selectedProvider && <option value={`provider:${selectedProviderId}`} disabled>服务商已删除，请重新选择</option>}
                         {customProviders.map(provider => <option key={provider.id} value={`provider:${provider.id}`}>{provider.name}</option>)}
-                        <option value="third">自定义</option>
+                        <option value="third">第三方 IP/域名源</option>
                     </select>
                 </div>
                 <div>
@@ -880,6 +881,10 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScann
                     />
                     {latencyLimitError && <p className="text-red-500 text-xs mt-1">{latencyLimitError}</p>}
                 </div>
+            </div>
+
+            <div className={ipSource === 'third' ? 'mb-4' : 'hidden'}>
+                <ThirdPartySource compact hidden={ipSource !== 'third'} />
             </div>
 
             <div className="mb-4 grid gap-4 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-end">

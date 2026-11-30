@@ -4,7 +4,6 @@ import { SavedIpList } from './components/SavedIpList';
 import { Login } from './components/Login';
 import { CloudflareIpList } from './components/CloudflareIpList';
 import { ApiDocs } from './components/ApiDocs';
-import { ThirdPartySource } from './components/ThirdPartySource';
 import { LogOut, Sun, Moon, Shirt } from 'lucide-react';
 import { ScanResult } from './utils/scanner'; import { ScannerResults } from './components/ScannerResults';import { ScannerConfig } from './components/ScannerConfig';
 
@@ -134,8 +133,7 @@ function App() {
         <main>
           <CloudflareIpList onDataLoaded={setCfIps} />
           
-          <ThirdPartySource />
-          
+
           <ScannerConfig cfIps={cfIps} onScanComplete={setScanResults} onScanProgress={setScanResults} />
           <ScannerResults scanResults={scanResults} onSaveSuccess={() => setRefreshKey(k => k + 1)} />
 
