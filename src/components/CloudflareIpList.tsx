@@ -17,9 +17,6 @@ interface ProviderDraft {
     text: string;
 }
 
-/** 自定义服务商列表每页最多渲染数量，避免数百条时页面过长。 */
-const PROVIDERS_PER_PAGE = 20;
-
 /**
  * 以统一列表管理只读官方网段和可编辑的自定义服务商网段。
  *
@@ -300,7 +297,7 @@ export function CloudflareIpList({ onDataLoaded }: CloudflareIpListProps) {
                             <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
                             <input type="search" value={providerSearch} onChange={event => { setProviderSearch(event.target.value); setProviderPage(1); }} placeholder="搜索服务商名称…" aria-label="搜索自定义服务商" className="w-full rounded-md border border-gray-200 bg-white py-2 pl-9 pr-3 text-sm text-gray-800 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-500/20 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-100" />
                         </div>
-                        {providers.length > PROVIDERS_PER_PAGE && <label className="flex items-center gap-1.5 text-xs text-gray-500 dark:text-gray-400">每页
+                        {providers.length > providerPageSize && <label className="flex items-center gap-1.5 text-xs text-gray-500 dark:text-gray-400">每页
                             <select value={providerPageSize} onChange={event => { setProviderPageSize(Number(event.target.value)); setProviderPage(1); }} className="rounded border border-gray-200 bg-white px-1.5 py-1 text-xs text-gray-700 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-200">
                                 <option value={10}>10</option><option value={20}>20</option><option value={50}>50</option><option value={100}>100</option>
                             </select>家
@@ -350,7 +347,7 @@ export function CloudflareIpList({ onDataLoaded }: CloudflareIpListProps) {
                             </div>}
                         </div>;
                     })}
-                    {filteredProviders.length > PROVIDERS_PER_PAGE && <div className="flex flex-wrap items-center justify-between gap-3 border-t border-gray-200 px-3 py-3 dark:border-gray-700">
+                    {filteredProviders.length > providerPageSize && <div className="flex flex-wrap items-center justify-between gap-3 border-t border-gray-200 px-3 py-3 dark:border-gray-700">
                         <span className="text-xs text-gray-500 dark:text-gray-400">显示 {(visibleProviderPage - 1) * providerPageSize + 1}–{Math.min(visibleProviderPage * providerPageSize, filteredProviders.length)} / {filteredProviders.length} 家</span>
                         <div className="flex items-center gap-2">
                             <button type="button" onClick={() => setProviderPage(page => Math.max(1, page - 1))} disabled={providerPage <= 1 || busy} className="rounded-md border border-gray-300 px-3 py-1.5 text-xs text-gray-700 disabled:cursor-not-allowed disabled:opacity-40 dark:border-gray-600 dark:text-gray-200">上一页</button>
