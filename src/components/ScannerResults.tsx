@@ -56,8 +56,8 @@ export function ScannerResults({ scanResults, onDeleteResults, onSaveSuccess }: 
     const [selectedResults, setSelectedResults] = useState<Set<string>>(new Set());
     const [isDownloadSpeedFilterEnabled, setIsDownloadSpeedFilterEnabled] = useState(false);
     const [downloadResultStatus, setDownloadResultStatus] = useState<'all' | 'success' | 'failure'>('all');
-    const [minimumDownloadSpeed, setMinimumDownloadSpeed] = useState('5');
-    const [maximumDownloadSpeed, setMaximumDownloadSpeed] = useState('');
+    const [downloadSpeedFilterValue, setDownloadSpeedFilterValue] = useState('5');
+    const [downloadSpeedFilterOperator, setDownloadSpeedFilterOperator] = useState<'lte' | 'gte'>('gte');
     const [downloadDuration, setDownloadDuration] = useState('3000');
     const [isDownloadTesting, setIsDownloadTesting] = useState(false);
     const [resultSortMode, setResultSortMode] = useState<'latency' | 'downloadSpeed'>('latency');
@@ -155,18 +155,10 @@ export function ScannerResults({ scanResults, onDeleteResults, onSaveSuccess }: 
     const ipsPerRegionTrim = ipsPerRegion.trim();
     const isIpsPerRegionFormatValid = /^\d+$/.test(ipsPerRegionTrim) && parseInt(ipsPerRegionTrim, 10) >= 1;
     const effectiveIpsPerRegion = isIpsPerRegionFormatValid ? parseInt(ipsPerRegionTrim, 10) : DEFAULT_IPS_PER_REGION;
-    const minimumDownloadSpeedValue = Number(minimumDownloadSpeed);
-    const isMinimumDownloadSpeedValid = minimumDownloadSpeed.trim() !== ''
-        && Number.isFinite(minimumDownloadSpeedValue)
-        && minimumDownloadSpeedValue >= 0;
-    const maximumDownloadSpeedValue = Number(maximumDownloadSpeed);
-    const isMaximumDownloadSpeedValid = maximumDownloadSpeed.trim() !== ''
-        && Number.isFinite(maximumDownloadSpeedValue)
-        && maximumDownloadSpeedValue >= 0;
-    const isDownloadSpeedRangeValid = !isDownloadSpeedFilterEnabled
-        || ((!minimumDownloadSpeed.trim() || isMinimumDownloadSpeedValid)
-            && (!maximumDownloadSpeed.trim() || isMaximumDownloadSpeedValid)
-            && (!minimumDownloadSpeed.trim() || !maximumDownloadSpeed.trim() || minimumDownloadSpeedValue <= maximumDownloadSpeedValue));
+    const downloadSpeedThreshold = Number(downloadSpeedFilterValue);
+    const isDownloadSpeedThresholdValid = downloadSpeedFilterValue.trim() !== ''
+        && Number.isFinite(downloadSpeedThreshold)
+        && downloadSpeedThreshold >= 0;
 
     const baseFilteredResults = resultsWithLatency.filter(result => {
         const latencyFailed = result.latency < 0;
@@ -230,9 +222,9 @@ export function ScannerResults({ scanResults, onDeleteResults, onSaveSuccess }: 
         if (downloadResultStatus === 'success' && !speedSucceeded) return false;
         if (!isDownloadSpeedFilterEnabled) return true;
         if (speedFailed || !speedSucceeded) return false;
-        if (!isDownloadSpeedRangeValid) return false;
-        if (minimumDownloadSpeed.trim() && speed < minimumDownloadSpeedValue) return false;
-        if (maximumDownloadSpeed.trim() && speed > maximumDownloadSpeedValue) return false;
+        if (!isDownloadSpeedThresholdValid) return false;
+        if (downloadSpeedFilterOperator === 'gte' && speed < downloadSpeedThreshold) return false;
+        if (downloadSpeedFilterOperator === 'lte' && speed > downloadSpeedThreshold) return false;
         return true;
     });
     const sortedResults = [...limitedResults].sort((left, right) => {
@@ -639,32 +631,30 @@ export function ScannerResults({ scanResults, onDeleteResults, onSaveSuccess }: 
                                         <option value="success">成功</option>
                                         <option value="failure">失败</option>
                                     </select>
-                                    <label htmlFor="minimum-download-speed" className="text-sm text-gray-600 dark:text-gray-300 cursor-pointer select-none">下载速度 ≥</label>
+                                    <label htmlFor="download-speed-filter-value" className="text-sm text-gray-600 dark:text-gray-300 cursor-pointer select-none">下载速度</label>
+                                    <select
+                                        aria-label="下载速度筛选条件"
+                                        value={downloadSpeedFilterOperator}
+                                        onChange={event => setDownloadSpeedFilterOperator(event.target.value as 'lte' | 'gte')}
+                                        disabled={!isDownloadSpeedFilterEnabled}
+                                        className="rounded-md border p-1 text-sm dark:border-gray-500 dark:bg-gray-600 dark:text-white disabled:opacity-60"
+                                    >
+                                        <option value="lte">≤</option>
+                                        <option value="gte">≥</option>
+                                    </select>
                                     <input
-                                        id="minimum-download-speed"
+                                        id="download-speed-filter-value"
                                         type="number"
                                         min="0"
                                         step="0.1"
-                                        value={minimumDownloadSpeed}
-                                        onChange={(e) => setMinimumDownloadSpeed(e.target.value)}
+                                        value={downloadSpeedFilterValue}
+                                        onChange={(e) => setDownloadSpeedFilterValue(e.target.value)}
                                         disabled={!isDownloadSpeedFilterEnabled}
-                                        className="p-1 border rounded-md w-24 text-sm dark:bg-gray-600 dark:border-gray-500 dark:text-white disabled:bg-gray-200 dark:disabled:bg-gray-800"
-                                    />
-                                    <label htmlFor="maximum-download-speed" className="text-sm text-gray-600 dark:text-gray-300 cursor-pointer select-none">≤</label>
-                                    <input
-                                        id="maximum-download-speed"
-                                        type="number"
-                                        min="0"
-                                        step="0.1"
-                                        value={maximumDownloadSpeed}
-                                        onChange={(e) => setMaximumDownloadSpeed(e.target.value)}
-                                        disabled={!isDownloadSpeedFilterEnabled}
-                                        placeholder="不限"
                                         className="p-1 border rounded-md w-24 text-sm dark:bg-gray-600 dark:border-gray-500 dark:text-white disabled:bg-gray-200 dark:disabled:bg-gray-800"
                                     />
                                     <span className="text-sm text-gray-600 dark:text-gray-300">MB/s</span>
-                                    {isDownloadSpeedFilterEnabled && !isDownloadSpeedRangeValid && (
-                                        <span className="text-xs text-red-500">请检查速度范围：数值须不小于 0，且下限不能大于上限</span>
+                                    {isDownloadSpeedFilterEnabled && !isDownloadSpeedThresholdValid && (
+                                        <span className="text-xs text-red-500">请输入不小于 0 的速度值</span>
                                     )}
                                 </div>
                             </div>

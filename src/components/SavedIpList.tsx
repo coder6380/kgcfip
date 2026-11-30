@@ -50,8 +50,8 @@ export function SavedIpList() {
     const [latencyResultStatus, setLatencyResultStatus] = useState<'all' | 'success' | 'failure'>('all');
     const [isDownloadSpeedFilterEnabled, setIsDownloadSpeedFilterEnabled] = useState(false);
     const [downloadResultStatus, setDownloadResultStatus] = useState<'all' | 'success' | 'failure'>('all');
-    const [minimumDownloadSpeed, setMinimumDownloadSpeed] = useState('5');
-    const [maximumDownloadSpeed, setMaximumDownloadSpeed] = useState('');
+    const [downloadSpeedFilterValue, setDownloadSpeedFilterValue] = useState('5');
+    const [downloadSpeedFilterOperator, setDownloadSpeedFilterOperator] = useState<'lte' | 'gte'>('gte');
     const [downloadDuration, setDownloadDuration] = useState('3000');
     const [isDownloadTesting, setIsDownloadTesting] = useState(false);
     const [downloadProgress, setDownloadProgress] = useState({ completed: 0, total: 0, currentIp: '' });
@@ -111,18 +111,10 @@ export function SavedIpList() {
     const isLatencyThresholdValid = latencyFilterValue.trim() !== ''
         && Number.isFinite(latencyThreshold)
         && latencyThreshold >= 0;
-    const minimumSpeed = Number(minimumDownloadSpeed);
-    const isMinimumSpeedValid = minimumDownloadSpeed.trim() !== ''
-        && Number.isFinite(minimumSpeed)
-        && minimumSpeed >= 0;
-    const maximumSpeed = Number(maximumDownloadSpeed);
-    const isMaximumSpeedValid = maximumDownloadSpeed.trim() !== ''
-        && Number.isFinite(maximumSpeed)
-        && maximumSpeed >= 0;
-    const isDownloadSpeedRangeValid = !isDownloadSpeedFilterEnabled
-        || ((!minimumDownloadSpeed.trim() || isMinimumSpeedValid)
-            && (!maximumDownloadSpeed.trim() || isMaximumSpeedValid)
-            && (!minimumDownloadSpeed.trim() || !maximumDownloadSpeed.trim() || minimumSpeed <= maximumSpeed));
+    const speedThreshold = Number(downloadSpeedFilterValue);
+    const isSpeedThresholdValid = downloadSpeedFilterValue.trim() !== ''
+        && Number.isFinite(speedThreshold)
+        && speedThreshold >= 0;
     const filteredItems = items.filter(item => {
         if (!selectedScenes.has(item.sceneName)) return false;
         const key = getSavedResultKey(item);
@@ -148,9 +140,9 @@ export function SavedIpList() {
         if (downloadResultStatus === 'failure' && !speedFailed) return false;
         if (downloadResultStatus === 'success' && !speedSucceeded) return false;
         if (isDownloadSpeedFilterEnabled) {
-            if (speedFailed || !speedSucceeded || !isDownloadSpeedRangeValid) return false;
-            if (minimumDownloadSpeed.trim() && speed < minimumSpeed) return false;
-            if (maximumDownloadSpeed.trim() && speed > maximumSpeed) return false;
+            if (speedFailed || !speedSucceeded || !isSpeedThresholdValid) return false;
+            if (downloadSpeedFilterOperator === 'gte' && speed < speedThreshold) return false;
+            if (downloadSpeedFilterOperator === 'lte' && speed > speedThreshold) return false;
         }
         return true;
     });
@@ -709,32 +701,29 @@ export function SavedIpList() {
                         <option value="success">成功</option>
                         <option value="failure">失败</option>
                     </select>
-                    <label htmlFor="saved-speed-filter-value" className="cursor-pointer select-none text-sm text-gray-600 dark:text-gray-300">带宽 ≥</label>
+                    <label htmlFor="saved-speed-filter-value" className="cursor-pointer select-none text-sm text-gray-600 dark:text-gray-300">带宽</label>
+                    <select
+                        aria-label="带宽筛选条件"
+                        value={downloadSpeedFilterOperator}
+                        onChange={event => setDownloadSpeedFilterOperator(event.target.value as 'lte' | 'gte')}
+                        disabled={!isDownloadSpeedFilterEnabled || isAnyTesting}
+                        className="rounded-md border p-1.5 text-sm dark:border-gray-500 dark:bg-gray-600 dark:text-white disabled:opacity-60"
+                    >
+                        <option value="lte">≤</option>
+                        <option value="gte">≥</option>
+                    </select>
                     <input
                         id="saved-speed-filter-value"
                         type="number"
                         min="0"
                         step="0.1"
-                        value={minimumDownloadSpeed}
-                        onChange={event => setMinimumDownloadSpeed(event.target.value)}
+                        value={downloadSpeedFilterValue}
+                        onChange={event => setDownloadSpeedFilterValue(event.target.value)}
                         disabled={!isDownloadSpeedFilterEnabled || isAnyTesting}
-                        placeholder="不限"
-                        className="w-24 rounded-md border p-1.5 text-sm dark:border-gray-500 dark:bg-gray-600 dark:text-white disabled:bg-gray-200 dark:disabled:bg-gray-800"
-                    />
-                    <label htmlFor="saved-speed-filter-maximum" className="text-sm text-gray-600 dark:text-gray-300">≤</label>
-                    <input
-                        id="saved-speed-filter-maximum"
-                        type="number"
-                        min="0"
-                        step="0.1"
-                        value={maximumDownloadSpeed}
-                        onChange={event => setMaximumDownloadSpeed(event.target.value)}
-                        disabled={!isDownloadSpeedFilterEnabled || isAnyTesting}
-                        placeholder="不限"
                         className="w-24 rounded-md border p-1.5 text-sm dark:border-gray-500 dark:bg-gray-600 dark:text-white disabled:bg-gray-200 dark:disabled:bg-gray-800"
                     />
                     <span className="text-sm text-gray-600 dark:text-gray-300">MB/s</span>
-                    {isDownloadSpeedFilterEnabled && !isDownloadSpeedRangeValid && <span className="text-xs text-red-500">请检查带宽范围，下限不能大于上限</span>}
+                    {isDownloadSpeedFilterEnabled && !isSpeedThresholdValid && <span className="text-xs text-red-500">请输入不小于 0 的带宽值</span>}
                 </div>
                 <span className="ml-auto text-xs text-gray-500 dark:text-gray-400">筛选结果 {filteredItems.length} 条</span>
             </div>
