@@ -189,8 +189,21 @@ export async function measureIpDownloadSpeed(
 /** 主扫描允许设置的最大延迟限制（毫秒），不包含连接预热耗时。 */
 export const MAX_SCAN_LATENCY_MS = 3000;
 
-/** 保存结果列表手动复测单个目标的总时限（毫秒），包含解析、预热和正式请求。 */
-export const BROWSER_RETEST_TIMEOUT_MS = 1000;
+/** 结果列表手动复测每个阶段的时限（毫秒）。 */
+export const BROWSER_RETEST_STAGE_TIMEOUT_MS = 1500;
+
+interface LatencyMeasurementOptions {
+    /** 域名解析阶段时限（毫秒）。 */
+    resolveTimeoutMs?: number;
+    /** OPTIONS 预热单次时限（毫秒）。 */
+    optionsTimeoutMs?: number;
+    /** GET 正式测量时限（毫秒）。 */
+    getTimeoutMs?: number;
+    /** OPTIONS 超时或连接失败时的最大尝试次数。 */
+    optionsAttempts?: number;
+    /** 可选的全流程总时限（毫秒）。 */
+    overallTimeoutMs?: number;
+}
 
 export interface IpLatencyMeasurement {
     latency: number;
@@ -199,21 +212,28 @@ export interface IpLatencyMeasurement {
 }
 
 /**
- * 手动复测列表中的单个目标，从解析到读取响应共用一秒预算。
+ * 复测结果列表中的单个目标，给解析、预热和正式请求分别设置时限。
  *
  * @param ip 目标 IP 或域名。
  * @param port 目标 HTTPS 端口。
  * @param signal 停止本轮复测的可选信号。
- * @param timeout 解析、预热及正式请求共用的总时限（毫秒），默认 1000。
+ * @param options 各阶段独立超时配置。
  * @returns 正式请求的延迟及机房；失败或取消时返回错误原因。
  */
 export function measureIpLatency(
     ip: string,
     port: number,
     signal?: AbortSignal,
-    timeout = BROWSER_RETEST_TIMEOUT_MS,
+    options: LatencyMeasurementOptions = {},
 ): Promise<IpLatencyMeasurement> {
-    return measureLatency(ip, port, timeout, signal, timeout);
+    const stageTimeout = BROWSER_RETEST_STAGE_TIMEOUT_MS;
+    return measureLatency(ip, port, stageTimeout, signal, {
+        resolveTimeoutMs: options.resolveTimeoutMs ?? stageTimeout,
+        optionsTimeoutMs: options.optionsTimeoutMs ?? stageTimeout,
+        getTimeoutMs: options.getTimeoutMs ?? stageTimeout,
+        optionsAttempts: options.optionsAttempts ?? 2,
+        overallTimeoutMs: options.overallTimeoutMs,
+    });
 }
 
 /**
@@ -223,7 +243,7 @@ export function measureIpLatency(
  * @param port 目标 HTTPS 端口。
  * @param timeout 正式请求的时限（毫秒），每次预热最多使用其两倍。
  * @param signal 调用方用于停止测速的可选信号。
- * @param overallTimeoutMs 可选的全流程总时限（毫秒）；复测时与 timeout 一致。
+ * @param options 阶段时限和可选总时限配置。
  * @returns 正式请求的延迟及机房；失败或取消时返回错误原因。
  */
 async function measureLatency(
@@ -231,7 +251,7 @@ async function measureLatency(
     port: number,
     timeout: number,
     signal?: AbortSignal,
-    overallTimeoutMs?: number,
+    options: LatencyMeasurementOptions = {},
 ): Promise<IpLatencyMeasurement> {
     const controller = new AbortController();
     let timedOut = false;
@@ -239,28 +259,34 @@ async function measureLatency(
     signal?.addEventListener('abort', abortFromCaller, { once: true });
     if (signal?.aborted) controller.abort();
     // 主扫描不能让预热消耗正式测量的时间；只有复测才限制整次操作时长。
-    const overallTimeoutId = overallTimeoutMs === undefined ? undefined : setTimeout(() => {
+    const overallTimeoutId = options.overallTimeoutMs === undefined ? undefined : setTimeout(() => {
         timedOut = true;
         controller.abort();
-    }, overallTimeoutMs);
+    }, options.overallTimeoutMs);
 
     try {
         let testIp = ip;
         if (isDomainName(testIp)) {
+            const resolveController = new AbortController();
+            const abortResolve = () => resolveController.abort();
+            controller.signal.addEventListener('abort', abortResolve, { once: true });
+            if (controller.signal.aborted) resolveController.abort();
             const resolveTimeoutId = setTimeout(() => {
                 timedOut = true;
-                controller.abort();
-            }, timeout);
+                resolveController.abort();
+            }, options.resolveTimeoutMs ?? timeout);
             let resolved: string | null;
             try {
-                resolved = await resolveDomainToIp(testIp, controller.signal);
+                resolved = await resolveDomainToIp(testIp, resolveController.signal);
             } finally {
                 clearTimeout(resolveTimeoutId);
+                controller.signal.removeEventListener('abort', abortResolve);
             }
             if (controller.signal.aborted) {
                 if (signal?.aborted) throw new DOMException('测速已停止', 'AbortError');
                 throw new Error('连接超时');
             }
+            if (timedOut) throw new Error('连接超时');
             if (!resolved) throw new Error('域名解析失败');
             testIp = resolved;
         }
@@ -305,25 +331,29 @@ async function measureLatency(
         // OPTIONS 预热连接，再用 GET 记录延迟。
         let lastOptionsError: unknown;
         let optionsSucceeded = false;
-        for (let attempt = 0; attempt < 3; attempt++) {
+        const optionsAttempts = options.optionsAttempts ?? 3;
+        for (let attempt = 0; attempt < optionsAttempts; attempt++) {
             if (controller.signal.aborted) throw new DOMException('测速已停止', 'AbortError');
             try {
-                const optionsResponse = await fetchWithTimeout('OPTIONS', timeout * 2);
+                const optionsResponse = await fetchWithTimeout('OPTIONS', options.optionsTimeoutMs ?? timeout * 2);
                 if (optionsResponse.status >= 200 && optionsResponse.status < 300) {
                     optionsSucceeded = true;
                     break;
                 }
                 lastOptionsError = new Error(`OPTIONS HTTP ${optionsResponse.status}`);
+                break;
             } catch (error) {
                 if (signal?.aborted) throw error;
                 lastOptionsError = error;
+                if (!(error instanceof TypeError)
+                    && !(error instanceof Error && error.message === '连接超时')) break;
             }
         }
         if (!optionsSucceeded) throw lastOptionsError || new Error('OPTIONS 不可用');
 
         if (controller.signal.aborted) throw new DOMException('测速已停止', 'AbortError');
         const requestStart = performance.now();
-        const response = await fetchWithTimeout('GET', timeout);
+        const response = await fetchWithTimeout('GET', options.getTimeoutMs ?? timeout);
         const latency = Math.max(1, Math.round(response.responseAt - requestStart));
 
         if (response.status !== 200) {

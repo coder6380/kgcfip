@@ -47,8 +47,35 @@ test('主扫描仍排除正式请求超过 500ms 的目标', async t => {
     assert.deepEqual(methods, ['OPTIONS', 'GET']);
 });
 
-test('列表复测仍在预热和正式请求合计超过 1 秒时超时', async t => {
-    const methods = mockLatencyEndpoint(t, 650, 650);
+test('结果列表复测按阶段独立计时，长预热不占用正式延迟预算', async t => {
+    const methods = mockLatencyEndpoint(t, 1200, 80);
+    const result = await measureIpLatency('192.0.2.1', 443);
+    assert.deepEqual(methods, ['OPTIONS', 'GET']);
+    assert.ok(result.latency > 0 && result.latency < 500);
+    assert.equal(result.error, undefined);
+});
+
+test('复测 OPTIONS 超时后最多重试一次并正常继续', async t => {
+    let attempts = 0;
+    const methods = [];
+    t.mock.method(globalThis, 'fetch', async (_url, { method, signal }) => {
+        methods.push(method);
+        if (method === 'OPTIONS' && attempts++ === 0) {
+            await delay(1600, undefined, { signal });
+        } else {
+            await delay(30, undefined, { signal });
+        }
+        return Response.json({ colo: 'HKG' });
+    });
+
+    const result = await measureIpLatency('192.0.2.1', 443);
+    assert.deepEqual(methods, ['OPTIONS', 'OPTIONS', 'GET']);
+    assert.ok(result.latency > 0);
+    assert.equal(result.error, undefined);
+});
+
+test('复测正式 GET 独立受 1.5 秒阶段时限约束', async t => {
+    const methods = mockLatencyEndpoint(t, 30, 1700);
     const result = await measureIpLatency('192.0.2.1', 443);
     assert.deepEqual(methods, ['OPTIONS', 'GET']);
     assert.equal(result.error, '连接超时');
