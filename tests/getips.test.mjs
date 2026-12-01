@@ -41,6 +41,9 @@ const scenes = {
         { ip: '198.51.100.10', port: 8443, latency: 80, colo: 'SJC' },
         { ip: '198.51.100.11', port: 443, latency: 160, colo: 'LAX' },
     ],
+    '澳门节点': [
+        { ip: '203.0.113.10', port: 443, latency: 90, colo: 'MFM' },
+    ],
 };
 
 test('重复 scene 合并多个指定场景并按延迟排序、统一截取', async () => {
@@ -63,5 +66,11 @@ test('单个 scene 参数继续兼容旧调用方式', async () => {
 test('场景参数缺失时继续聚合全部场景', async () => {
     const result = await requestGetips(scenes, '');
     assert.equal(result.status, 200);
-    assert.equal(result.body.split('\n').length, 4);
+    assert.equal(result.body.split('\n').length, 5);
+});
+
+test('澳门机房使用 MFM 代码输出澳门地区名称和国旗', async () => {
+    const result = await requestGetips(scenes, '&scene=%E6%BE%B3%E9%97%A8%E8%8A%82%E7%82%B9');
+    assert.equal(result.status, 200);
+    assert.equal(result.body, '203.0.113.10:443#🇲🇴澳门|澳门节点|90ms');
 });
