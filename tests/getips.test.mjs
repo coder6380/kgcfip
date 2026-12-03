@@ -74,3 +74,10 @@ test('澳门机房使用 MFM 代码输出澳门地区名称和国旗', async () 
     assert.equal(result.status, 200);
     assert.equal(result.body, '203.0.113.10:443#🇲🇴澳门|澳门节点|90ms');
 });
+
+test('澳门机房与香港、台湾归属同一个中国扫描分组但保留澳门国旗', async () => {
+    const { coloCountryMap, getFlagUrl, getColoName } = await import('../src/utils/colo.ts');
+    assert.equal(coloCountryMap.MFM, 'cn');
+    assert.equal(getFlagUrl('MFM'), '/flags/cn.png');
+    assert.equal(getColoName('MFM'), '🇲🇴 澳门');
+});
