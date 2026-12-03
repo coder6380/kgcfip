@@ -84,6 +84,9 @@ const REGION_GROUPS = (() => {
     })).sort((left, right) => left.name.localeCompare(right.name, 'zh-CN'));
 })();
 
+/** 页面初次加载时默认勾选的扫描国家/地区代码。 */
+const DEFAULT_SCAN_COUNTRY_CODES = new Set(['cn', 'jp', 'sg', 'kr', 'de', 'nl', 'us']);
+
 export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScannerConfigAndControlProps) {
     const [count, setCount] = useState<string>('50');
     const [threads, setThreads] = useState<string>('16');
@@ -96,7 +99,11 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScann
     const [selectedProviderId, setSelectedProviderId] = useState('');
     const customProviders = getCustomIpProviders(cfIps);
     const selectedProvider = customProviders.find(provider => provider.id === selectedProviderId);
-    const [selectedColos, setSelectedColos] = useState<Set<string>>(new Set());
+    const [selectedColos, setSelectedColos] = useState<Set<string>>(() => new Set(
+        REGION_GROUPS
+            .filter(group => DEFAULT_SCAN_COUNTRY_CODES.has(group.countryCode))
+            .flatMap(group => group.colos),
+    ));
     const [activeScanColos, setActiveScanColos] = useState<Set<string>>(new Set());
     const [isRegionPickerOpen, setIsRegionPickerOpen] = useState(false);
     const [regionSearch, setRegionSearch] = useState('');
