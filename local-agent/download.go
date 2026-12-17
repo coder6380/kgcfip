@@ -2,9 +2,9 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"strconv"
@@ -51,7 +51,7 @@ func measureDownload(ctx context.Context, p measurementRequest, cfg Config) (res
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return dialer.DialContext(ctx, "tcp", address)
 		},
-		TLSClientConfig:       &tls.Config{ServerName: cfg.SNI, InsecureSkipVerify: true, NextProtos: []string{"http/1.1"}},
+		TLSClientConfig:       tlsConfig(cfg),
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 15 * time.Second,
 		DisableCompression:    true,
@@ -100,6 +100,11 @@ func measureDownload(ctx context.Context, p measurementRequest, cfg Config) (res
 		if resp.StatusCode != http.StatusOK {
 			resp.Body.Close()
 			return result, fmt.Errorf("HTTP %d", resp.StatusCode)
+		}
+		mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+		if err != nil || mediaType != "application/octet-stream" {
+			resp.Body.Close()
+			return result, fmt.Errorf("无效的下载响应类型: %q", resp.Header.Get("Content-Type"))
 		}
 		limited := io.LimitReader(resp.Body, maxDownloadBytes)
 		var responseBytes int64

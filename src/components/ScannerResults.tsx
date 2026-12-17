@@ -85,9 +85,9 @@ export function ScannerResults({ scanResults, isScanning, onDeleteResults, onSav
         return {
             ...result,
             latency: measurement.latency ?? -1,
-            colo: measurement.latency && measurement.latency > 0 && measurement.colo && measurement.colo !== '-'
-                ? measurement.colo
-                : result.colo,
+            colo: (measurement.latency ?? -1) <= 0
+                ? undefined
+                : measurement.colo && measurement.colo !== '-' ? measurement.colo : result.colo,
             error: measurement.error,
         };
     });
@@ -929,7 +929,7 @@ export function ScannerResults({ scanResults, isScanning, onDeleteResults, onSav
                                                 ? '待复测'
                                                 : latency > -1
                                                     ? `${latency}ms`
-                                                    : <span title={latencyMeasurement?.error || '延迟测试失败'}>N/A</span>}
+                                                    : <span title={latencyMeasurement?.error || result.error || '延迟测试失败'}>失败</span>}
                                     </td>
                                     <td className="px-6 py-4 whitespace-nowrap text-sm font-semibold text-gray-700 dark:text-gray-200">
                                         {measurement?.status === 'testing' ? '测速中...' :

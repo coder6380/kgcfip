@@ -94,7 +94,7 @@ test('global mode routes latency and download to the selected backend', async t 
         if (String(url).endsWith('/download')) return Response.json({ ok: true, downloadSpeedMBps: 7 });
         if (options.method === 'OPTIONS') return new Response(null, { status: 200 });
         if (String(url).includes('/ip.json')) return Response.json({ colo: 'HKG' });
-        if (String(url).includes('/__down')) return new Response(new Uint8Array(1000));
+        if (String(url).includes('/__down')) return new Response(new Uint8Array(1000), { headers: { 'Content-Type': 'application/octet-stream' } });
         assert.fail(`unexpected request ${url}`);
     });
     const base = 'http://127.0.0.1:15888';
@@ -106,4 +106,12 @@ test('global mode routes latency and download to the selected backend', async t 
     assert.ok(await measureSelectedDownload('browser', base, '192.0.2.1', 443, 3000) > 0);
     assert.equal(requests.length, 3);
     assert.ok(requests.every(x => x.url.includes('.ns.psb.kdns.fr:443/')));
+});
+
+
+test('browser download rejects an HTTP 200 HTML response', async t => {
+    t.mock.method(globalThis, 'fetch', async () => new Response('<html>ordinary website</html>', {
+        headers: { 'Content-Type': 'text/html' },
+    }));
+    await assert.rejects(measureSelectedDownload('browser', null, '192.0.2.1', 443, 100), /无效的下载响应类型/);
 });

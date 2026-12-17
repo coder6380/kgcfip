@@ -1,6 +1,9 @@
 package main
 
-import "flag"
+import (
+	"crypto/x509"
+	"flag"
+)
 
 type Config struct {
 	Debug        bool
@@ -13,6 +16,7 @@ type Config struct {
 	SNI          string
 	HTTPHost     string
 	TracePath    string
+	rootCAs      *x509.CertPool
 }
 
 func defaults() Config {

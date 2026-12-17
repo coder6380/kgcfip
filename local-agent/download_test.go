@@ -17,6 +17,7 @@ import (
 func TestDownloadContinuesAcrossCompletedResponses(t *testing.T) {
 	var requests atomic.Int32
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
 		requests.Add(1)
 		select {
 		case <-r.Context().Done():
@@ -34,7 +35,7 @@ func TestDownloadContinuesAcrossCompletedResponses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := measureDownload(context.Background(), measurementRequest{IP: host, Port: port, DurationMs: 150}, defaults())
+	result, err := measureDownload(context.Background(), measurementRequest{IP: host, Port: port, DurationMs: 150}, trustedTestConfig(server))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,6 +47,7 @@ func TestDownloadContinuesAcrossCompletedResponses(t *testing.T) {
 func TestDownloadStopsWhenClientCancels(t *testing.T) {
 	started := make(chan struct{})
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
 		_, _ = w.Write([]byte("data"))
 		w.(http.Flusher).Flush()
 		close(started)
@@ -64,7 +66,7 @@ func TestDownloadStopsWhenClientCancels(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		_, err := measureDownload(ctx, measurementRequest{IP: host, Port: port, DurationMs: 5000}, defaults())
+		_, err := measureDownload(ctx, measurementRequest{IP: host, Port: port, DurationMs: 5000}, trustedTestConfig(server))
 		done <- err
 	}()
 	select {
@@ -85,6 +87,7 @@ func TestDownloadStopsWhenClientCancels(t *testing.T) {
 
 func TestDownloadMeasuresStreamAndStops(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
 		if r.URL.Path != "/__down" {
 			t.Errorf("unexpected path %q", r.URL.Path)
 		}
@@ -110,7 +113,7 @@ func TestDownloadMeasuresStreamAndStops(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := measureDownload(context.Background(), measurementRequest{IP: host, Port: port, DurationMs: 150}, defaults())
+	result, err := measureDownload(context.Background(), measurementRequest{IP: host, Port: port, DurationMs: 150}, trustedTestConfig(server))
 	if err != nil {
 		t.Fatal(err)
 	}

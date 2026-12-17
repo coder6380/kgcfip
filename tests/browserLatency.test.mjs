@@ -81,3 +81,17 @@ test('复测正式 GET 独立受 1.5 秒阶段时限约束', async t => {
     assert.equal(result.error, '连接超时');
     assert.equal(result.latency, -1);
 });
+
+
+test('browser latency rejects HTTP 200 responses without valid colo metadata', async t => {
+    for (const body of ['<html>ordinary website</html>', '{}', '{"colo":"invalid"}', 'null']) {
+        await t.test(body, async t => {
+            t.mock.method(globalThis, 'fetch', async (_url, { method }) =>
+                method === 'OPTIONS' ? new Response(null, { status: 200 }) : new Response(body));
+            const result = await measureIpLatency('192.0.2.1', 443);
+            assert.equal(result.latency, -1);
+            assert.ok(result.error);
+            assert.deepEqual(await scanOneTarget(), []);
+        });
+    }
+});

@@ -373,9 +373,9 @@ export function SavedIpList({ measurementMode, agentBaseUrl }: { measurementMode
                     return {
                         ...result,
                         latency,
-                        colo: latency > 0 && measurement.colo && measurement.colo !== '-'
-                            ? measurement.colo
-                            : result.colo,
+                        colo: latency <= 0
+                            ? undefined
+                            : measurement.colo && measurement.colo !== '-' ? measurement.colo : result.colo,
                         error: measurement.error || undefined,
                     };
                 });

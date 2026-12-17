@@ -140,6 +140,8 @@ export async function measureIpDownloadSpeed(
             cache: 'no-store',
         });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const contentType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
+        if (contentType !== 'application/octet-stream') throw new Error('无效的下载响应类型');
         if (!response.body) throw new Error('浏览器无法读取下载数据');
 
         const reader = response.body.getReader();
@@ -361,14 +363,16 @@ async function measureLatency(
             return { latency: -1, colo: error, error };
         }
 
-        let data: { colo?: string } = {};
+        let data: { colo?: unknown };
         try {
-            data = JSON.parse(new TextDecoder().decode(response.body)) as { colo?: string };
+            data = JSON.parse(new TextDecoder().decode(response.body)) as { colo?: unknown };
         } catch {
-            // The response body is small metadata; keep the measured HTTP response if it is malformed.
+            throw new Error('无效的测速响应');
         }
+        const colo = typeof data?.colo === 'string' ? data.colo.trim().toUpperCase() : '';
+        if (!/^[A-Z]{3}$/.test(colo)) throw new Error('测速响应缺少有效机房信息');
 
-        return { latency, colo: data?.colo || '-' };
+        return { latency, colo };
 
     } catch (error: any) {
         if (signal?.aborted) return { latency: -1, colo: 'Stopped', error: '测速已停止' };

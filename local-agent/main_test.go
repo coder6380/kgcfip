@@ -17,14 +17,14 @@ import (
 
 func TestLatencyEndpointDoesNotReplaceScanState(t *testing.T) {
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, "colo=HKG\nloc=HK\n")
+		fmt.Fprint(w, testTraceResponse)
 	}))
 	defer upstream.Close()
 	host, port, err := net.SplitHostPort(upstream.Listener.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{cfg: defaults()}
+	s := &Server{cfg: trustedTestConfig(upstream)}
 	s.state.TaskID = "existing-task"
 	res := httptest.NewRecorder()
 	s.ServeHTTP(res, httptest.NewRequest("POST", "/latency", strings.NewReader(fmt.Sprintf(`{"ip":%q,"port":%s}`, host, port))))
@@ -58,7 +58,9 @@ func TestLatencyCancellationClosesInFlightRequest(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan Result, 1)
-	go func() { done <- measureContext(ctx, Target{IP: host, Host: host, Port: port}, defaults()) }()
+	go func() {
+		done <- measureContext(ctx, Target{IP: host, Host: host, Port: port}, trustedTestConfig(upstream))
+	}()
 	select {
 	case <-started:
 	case <-time.After(3 * time.Second):
@@ -78,7 +80,7 @@ func TestLatencyCancellationClosesInFlightRequest(t *testing.T) {
 func TestLatencyUsesTCPMedianAndStillValidatesHTTP(t *testing.T) {
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(300 * time.Millisecond)
-		fmt.Fprint(w, "colo=HKG\nloc=HK\n")
+		fmt.Fprint(w, testTraceResponse)
 	}))
 	defer upstream.Close()
 	host, portText, err := net.SplitHostPort(upstream.Listener.Addr().String())
@@ -89,7 +91,7 @@ func TestLatencyUsesTCPMedianAndStillValidatesHTTP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := defaults()
+	cfg := trustedTestConfig(upstream)
 	cfg.LatencyLimit = 200
 	r := measure(Target{IP: host, Host: host, Port: port}, cfg)
 	if len(r.TCPSamplesMs) != 3 {
@@ -113,7 +115,7 @@ func TestLatencyRejectsFailedHTTPS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := measure(Target{IP: host, Host: host, Port: port}, defaults())
+	r := measure(Target{IP: host, Host: host, Port: port}, trustedTestConfig(upstream))
 	if r.OK || r.Status != http.StatusForbidden || len(r.TCPSamplesMs) != 3 {
 		t.Fatalf("unexpected result: %+v", r)
 	}
@@ -125,13 +127,13 @@ func TestScanAndProgress(t *testing.T) {
 			t.Errorf("unexpected path %s", r.URL.Path)
 		}
 		time.Sleep(5 * time.Millisecond)
-		fmt.Fprint(w, "colo=HKG\nloc=HK\n")
+		fmt.Fprint(w, testTraceResponse)
 	}))
 	upstream.TLS = &tls.Config{NextProtos: []string{"http/1.1"}}
 	upstream.StartTLS()
 	defer upstream.Close()
 	host, port, _ := net.SplitHostPort(upstream.Listener.Addr().String())
-	s := &Server{cfg: defaults()}
+	s := &Server{cfg: trustedTestConfig(upstream)}
 	body := fmt.Sprintf(`{"targets":[{"ip":%q,"host":"example.test","port":%s}]}`, host, port)
 	req := httptest.NewRequest("POST", "/scan", strings.NewReader(body))
 	req.Header.Set("Origin", "https://example.test")
@@ -213,14 +215,14 @@ func TestConcurrentScanAndStop(t *testing.T) {
 		default:
 		}
 		<-release
-		fmt.Fprint(w, "colo=HKG\nloc=HK\n")
+		fmt.Fprint(w, testTraceResponse)
 	}))
 	defer upstream.Close()
 	host, port, err := net.SplitHostPort(upstream.Listener.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{cfg: defaults()}
+	s := &Server{cfg: trustedTestConfig(upstream)}
 	body := fmt.Sprintf(`{"targets":[{"ip":%q,"host":"first","port":%s},{"ip":%q,"host":"second","port":%s}],"threads":1}`, host, port, host, port)
 	post := func(path, body string) *httptest.ResponseRecorder {
 		r := httptest.NewRecorder()

@@ -67,9 +67,9 @@ func measureContext(ctx context.Context, t Target, c Config) Result {
 	// TLS and HTTP times remain cumulative from the third connection's start.
 	elapsed := func() int64 { return int64(math.Round(float64(time.Since(start)) / float64(time.Millisecond))) }
 	_ = conn.SetDeadline(time.Now().Add(timeout))
-	tc := tls.Client(conn, &tls.Config{ServerName: c.SNI, InsecureSkipVerify: true, NextProtos: []string{"http/1.1"}})
+	tc := tls.Client(conn, tlsConfig(c))
 	if e := tc.Handshake(); e != nil {
-		return fail(e)
+		return fail(fmt.Errorf("TLS 握手或证书验证失败: %w", e))
 	}
 	defer tc.Close()
 	r.TLSMs = elapsed()
@@ -104,24 +104,25 @@ func measureContext(ctx context.Context, t Target, c Config) Result {
 	if e != nil {
 		return fail(e)
 	}
+	fields := make(map[string]string)
 	for _, line := range strings.Split(string(body), "\n") {
 		k, v, found := strings.Cut(line, "=")
 		if found {
-			switch strings.TrimSpace(k) {
-			case "colo":
-				r.Colo = strings.TrimSpace(v)
-			case "loc":
-				r.Loc = strings.TrimSpace(v)
-			}
+			fields[strings.TrimSpace(k)] = strings.TrimSpace(v)
 		}
 	}
-	if r.Colo == "" {
-		ray := resp.Header.Get("Cf-Ray")
-		if ray != "" {
-			parts := strings.Split(ray, "-")
-			r.Colo = parts[len(parts)-1]
+	colo := fields["colo"]
+	validColo := len(colo) == 3
+	for _, ch := range colo {
+		if ch < 'A' || ch > 'Z' {
+			validColo = false
+			break
 		}
 	}
+	if !strings.EqualFold(fields["h"], c.HTTPHost) || net.ParseIP(fields["ip"]) == nil || !validColo {
+		return fail(fmt.Errorf("无效的 Cloudflare trace 响应：缺少或错误的域名、IP 或机房信息"))
+	}
+	r.Colo, r.Loc = colo, fields["loc"]
 	r.OK = r.Latency > 0 && r.Latency <= int64(c.LatencyLimit)
 	return r
 }
