@@ -444,7 +444,9 @@ function greatestCommonDivisor(left: number, right: number): number {
 }
 
 /** Creates a randomized, duplicate-free traversal of every address in the CIDRs. */
-export function createRandomIpv4CandidatePool(cidrs: string[]): ScanCandidateSource {
+export interface Ipv4PoolSnapshot { ordinal: number; step: number; emitted: number; total: number }
+
+export function createRandomIpv4CandidatePool(cidrs: string[], snapshot?: Ipv4PoolSnapshot): ScanCandidateSource & { snapshot(): Ipv4PoolSnapshot } {
     const blocks = cidrs.flatMap(cidr => {
         const normalized = normalizeIpv4Cidr(cidr);
         if (!normalized) return [];
@@ -480,8 +482,19 @@ export function createRandomIpv4CandidatePool(cidrs: string[]): ScanCandidateSou
     }
 
     let emitted = 0;
+    if (snapshot) {
+        if (snapshot.total !== total || !Number.isInteger(snapshot.ordinal) || !Number.isInteger(snapshot.step) || !Number.isInteger(snapshot.emitted) ||
+            snapshot.emitted < 0 || snapshot.emitted > total || snapshot.ordinal < 0 || (total > 0 && snapshot.ordinal >= total) ||
+            snapshot.step < 1 || (total > 1 && (snapshot.step >= total || greatestCommonDivisor(snapshot.step, total) !== 1))) {
+            throw new Error('无法恢复 IP 候选队列');
+        }
+        ordinal = snapshot.ordinal;
+        step = snapshot.step;
+        emitted = snapshot.emitted;
+    }
     return {
         total,
+        snapshot: () => ({ ordinal, step, emitted, total }),
         next() {
             if (emitted >= total) return undefined;
             let low = 0;

@@ -1,10 +1,9 @@
+import { measureSelectedDownload, measureSelectedLatency } from '../utils/measurement';
 import { useState, useEffect, useRef } from 'react';
 import { saveResults, getScenes } from '../api';
 import {
   ScanResult,
   getLatencyColor,
-  measureIpDownloadSpeed,
-  measureIpLatency,
 } from '../utils/scanner';
 import { useToast } from './Toast';
 import { Copy, Gauge, ListFilter, RefreshCw, Save, StopCircle, Trash2 } from 'lucide-react';
@@ -14,7 +13,10 @@ import { formatIpTextLine } from '../utils/ipTextFormat';
 import { useConfirm } from './ConfirmDialog';
 
 interface IpScannerResultsAndSaveProps {
+    measurementMode: 'browser' | 'local';
+    agentBaseUrl: string | null;
     scanResults: ScanResult[];
+    isScanning: boolean;
     onDeleteResults: (endpointKeys: Set<string>) => void;
     onSaveSuccess?: () => void;
 }
@@ -36,7 +38,7 @@ const getResultKey = (result: Pick<ScanResult, 'ip' | 'port'>) => `${result.ip}:
 const uniqueResultsByEndpoint = (results: ScanResult[]) =>
     Array.from(new Map(results.map(result => [getResultKey(result), result])).values());
 
-export function ScannerResults({ scanResults, onDeleteResults, onSaveSuccess }: IpScannerResultsAndSaveProps) {
+export function ScannerResults({ scanResults, isScanning, onDeleteResults, onSaveSuccess, measurementMode, agentBaseUrl }: IpScannerResultsAndSaveProps) {
     const [ipsPerRegion, setIpsPerRegion] = useState<string>(String(DEFAULT_IPS_PER_REGION));
     const [ipsPerRegionError, setIpsPerRegionError] = useState<string>('');
     const [isLatencyFilterEnabled, setIsLatencyFilterEnabled] = useState(false);
@@ -305,6 +307,10 @@ export function ScannerResults({ scanResults, onDeleteResults, onSaveSuccess }: 
     }, [scanResults]);
 
     const handleDownloadSpeedTest = async () => {
+        if (measurementMode === 'local' && !agentBaseUrl) {
+            showToast('Agent 未连接，请先检测服务', 'warning');
+            return;
+        }
         const targets = [...downloadSpeedTestTargets];
         if (targets.length === 0) {
             showToast('当前筛选列表没有可测速的 IP', 'warning');
@@ -332,11 +338,8 @@ export function ScannerResults({ scanResults, onDeleteResults, onSaveSuccess }: 
                 setDownloadMeasurements(previous => ({ ...previous, [key]: { status: 'testing' } }));
 
                 try {
-                    const speed = await measureIpDownloadSpeed(
-                        result.ip,
-                        result.port,
-                        Number(downloadDuration),
-                        controller.signal,
+                    const speed = await measureSelectedDownload(
+                        measurementMode, agentBaseUrl, result.ip, result.port, Number(downloadDuration), controller.signal,
                     );
                     setDownloadMeasurements(previous => ({ ...previous, [key]: { status: 'done', speed } }));
                 } catch (error) {
@@ -380,6 +383,10 @@ export function ScannerResults({ scanResults, onDeleteResults, onSaveSuccess }: 
     const handleStopLatencyTest = () => latencyControllerRef.current?.abort();
 
     const handleLatencyTest = async () => {
+        if (measurementMode === 'local' && !agentBaseUrl) {
+            showToast('Agent 未连接，请先检测服务', 'warning');
+            return;
+        }
         if (isDownloadTesting || isLatencyTesting) return;
         const targets = [...latencyTestTargets];
         if (targets.length === 0) {
@@ -413,10 +420,8 @@ export function ScannerResults({ scanResults, onDeleteResults, onSaveSuccess }: 
                     setLatencyMeasurements(previous => ({ ...previous, [key]: { status: 'testing' } }));
 
                     try {
-                        const measurement = await measureIpLatency(
-                            result.ip,
-                            result.port,
-                            controller.signal,
+                        const measurement = await measureSelectedLatency(
+                            measurementMode, agentBaseUrl, result.ip, result.port, controller.signal,
                         );
                         if (controller.signal.aborted) return;
                         const value: LatencyMeasurement = { status: 'done', ...measurement };
@@ -524,10 +529,10 @@ export function ScannerResults({ scanResults, onDeleteResults, onSaveSuccess }: 
 
     return (
         
-        <div className="bg-white dark:bg-gray-800 shadow-md rounded-lg p-6 mb-8">
+        <div className="dashboard-card bg-white dark:bg-gray-800 rounded-2xl p-5 sm:p-6 mb-5">
             <div className="flex items-center gap-3 mb-4">
-                <ListFilter className="w-7 h-7 text-purple-500" />
-                <h2 className="text-2xl font-semibold text-gray-700 dark:text-gray-200">优选结果列表</h2>
+                <span className="dashboard-icon"><ListFilter className="w-5 h-5" /></span>
+                <h2 className="text-lg font-semibold text-slate-800 dark:text-gray-100">优选结果列表</h2>
             </div>
             {scanResults.length > 0 ? (
                 <>
@@ -850,7 +855,7 @@ export function ScannerResults({ scanResults, onDeleteResults, onSaveSuccess }: 
                             </div>
                         )}
                     </div>
-                    <div className="max-h-96 overflow-y-auto">
+                    <div className="max-h-96 overflow-auto">
                     <table className="min-w-full divide-y divide-gray-200 dark:divide-gray-700">
                         <thead className="bg-gray-50 dark:bg-gray-700 sticky top-0">
                             <tr>
@@ -1032,7 +1037,12 @@ export function ScannerResults({ scanResults, onDeleteResults, onSaveSuccess }: 
                 </div>
                 </>
             ) : (
-                <p className="text-gray-500 dark:text-gray-400 text-center">暂无测试结果数据</p>
+                <div className="scan-empty">
+                    <span className="scan-empty-icon"><Gauge className="h-8 w-8" /></span>
+                    <h3>{isScanning ? '正在寻找可用 IP' : '准备开始测速'}</h3>
+                    <p>{isScanning ? '正在测试候选地址，符合条件的结果会显示在这里。' : '设置扫描条件并开始测速，结果会实时显示在这里。'}</p>
+                    {!isScanning && <div className="scan-empty-steps"><span>01 设置条件</span><span>02 开始测速</span><span>03 筛选保存</span></div>}
+                </div>
             )}
         </div>
     );

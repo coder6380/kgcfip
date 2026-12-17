@@ -1,5 +1,5 @@
 import { useToast } from './Toast';
-import { Copy, Key } from 'lucide-react';
+import { ChevronDown, Copy, Key } from 'lucide-react';
 
 interface ApiDocsProps {
     apiToken: string;
@@ -9,16 +9,19 @@ export function ApiDocs({ apiToken }: ApiDocsProps) {
     const { showToast } = useToast();
 
     return (
-        <div className="bg-white dark:bg-gray-800 shadow-md rounded-lg p-6 mb-8">
-            <div className="flex items-center gap-3 mb-4">
+        <details open className="dashboard-card group bg-white dark:bg-gray-800 rounded-2xl p-6 mb-8">
+            <summary className="flex cursor-pointer list-none items-center gap-3 [&::-webkit-details-marker]:hidden">
                 <Key className="w-7 h-7 text-orange-500" />
                 <h2 className="text-2xl font-semibold text-gray-700 dark:text-gray-200">API接口</h2>
-            </div>
+                <span className="ml-auto hidden sm:inline text-sm text-gray-500 dark:text-gray-400">查看订阅地址与参数</span>
+                <ChevronDown className="ml-auto sm:ml-0 h-5 w-5 text-gray-400 transition-transform group-open:rotate-180" />
+            </summary>
+            <div className="mt-4 min-w-0">
             <p className="text-sm text-gray-500 dark:text-gray-400 mb-4">
                 使用以下链接获取纯文本格式的优选IP列表：
             </p>
             <div className="flex items-center gap-2">
-                <div className="flex-1 px-3 py-2 bg-gray-100 dark:bg-gray-700 rounded text-sm font-mono text-gray-800 dark:text-gray-200 break-all border border-gray-200 dark:border-gray-600">
+                <div className="min-w-0 flex-1 px-3 py-2 bg-gray-100 dark:bg-gray-700 rounded text-sm font-mono text-gray-800 dark:text-gray-200 break-all border border-gray-200 dark:border-gray-600">
                     {window.location.origin}/api/getips?token={apiToken || '请重新登录获取Token'}
                 </div>
                 <button
@@ -45,9 +48,10 @@ export function ApiDocs({ apiToken }: ApiDocsProps) {
             <p className="text-sm text-gray-500 dark:text-gray-400 mb-2">
                 示例:
             </p>
-            <div className="text-sm text-gray-500 dark:text-gray-400 mb-2">
+            <div className="break-all text-sm text-gray-500 dark:text-gray-400 mb-2">
                     {`${window.location.origin}/api/getips?token=${apiToken || 'TOKEN'}&scene=家庭电信&scene=家庭联通&latency=200&region=SJC&count=10`}
             </div>
-        </div>
+            </div>
+        </details>
     );
 }

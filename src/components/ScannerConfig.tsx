@@ -1,3 +1,4 @@
+import { inspectExistingAgentTask, scanWithAgent, stopExistingAgentTask } from '../utils/agentScan';
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { CloudflareIps, getThirdPartySourceList, getThirdPartySourceIps } from '../api';
 import { ThirdPartySource } from './ThirdPartySource';
@@ -30,6 +31,7 @@ import {
     MAX_SCAN_LATENCY_MS,
     ScanResult,
     type ScanCandidateSource,
+    type Ipv4PoolSnapshot,
     CF_CIDR_LIST,
     isDomainName,
     resolveDomainToIp,
@@ -39,18 +41,45 @@ import { coloCountryMap, coloMap, getColoText } from '../utils/colo';
 import { isColoSelectable, isRegionCountrySelectable, isRegionQualifiedResult, matchesSelectedColo } from '../utils/regionFilter';
 import { assignScanPort, parseThirdPartySource, type ScannerIpSource } from '../utils/scannerTarget';
 import {
-    probeLocalAgent, startAgentScan, fetchAgentProgress, stopAgentScan,
+    probeLocalAgent,
     DEFAULT_AGENT_PORT,
+    DEFAULT_AGENT_URL,
+    normalizeAgentUrl,
     type AgentResult, type AgentProbeResult,
 } from '../utils/localAgent';
 import { useToast } from './Toast';
-import { Gauge, Play, StopCircle, Loader2, Pause, Square, Cpu, RefreshCw, AlertTriangle, CheckCircle2, ChevronDown, MapPin, Plus, Search } from 'lucide-react';
+import { Gauge, Play, StopCircle, Loader2, Pause, Cpu, RefreshCw, AlertTriangle, CheckCircle2, ChevronDown, MapPin, Plus, Search } from 'lucide-react';
 import { useConfirm } from './ConfirmDialog';
+
+interface ScanRecovery {
+    version: 1; baseUrl: string; cidrs?: string[]; pool?: Ipv4PoolSnapshot;
+    targets?: string[]; resolvedMap?: Record<string, string | null>; targetIndex: number;
+    pending: { taskId: string | null; since: number } | null;
+    count: number; threads: number; latencyLimit: number; source: ScannerIpSource;
+    selectedPort: number | 'random'; providerId?: string; colos: string[]; total: number; progress: number;
+    mismatch: number; failures: number; results: ScanResult[]; startedAt: number;
+}
+const RECOVERY_KEY = 'kgcfip.agentScan.v1';
+function readRecovery(): ScanRecovery | null {
+    try {
+        const raw = sessionStorage.getItem(RECOVERY_KEY);
+        const value = raw ? JSON.parse(raw) as ScanRecovery : null;
+        return value?.version === 1 && typeof value.baseUrl === 'string' && Array.isArray(value.results) ? value : null;
+    } catch { return null; }
+}
+function writeRecovery(value: ScanRecovery): void {
+    try { sessionStorage.setItem(RECOVERY_KEY, JSON.stringify(value)); }
+    catch { throw new Error('无法保存扫描进度，请检查浏览器存储空间'); }
+}
 
 interface IpScannerConfigAndControlProps {
     cfIps: CloudflareIps | null;
+    activeTab: 'browser' | 'local';
+    setActiveTab: (mode: 'browser' | 'local') => void;
+    onAgentBaseUrlChange: (url: string | null) => void;
     onScanComplete: (results: ScanResult[]) => void;
     onScanProgress: (results: ScanResult[]) => void;
+    onScanStateChange: (active: boolean) => void;
 }
 
 const CLOUDFLARE_HTTPS_PORTS = [443, 2053, 2083, 2087, 2096, 8443];
@@ -87,10 +116,10 @@ const REGION_GROUPS = (() => {
 /** 页面初次加载时默认勾选的扫描国家/地区代码。 */
 const DEFAULT_SCAN_COUNTRY_CODES = new Set(['cn', 'jp', 'sg', 'kr', 'de', 'nl', 'us']);
 
-export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScannerConfigAndControlProps) {
+export function ScannerConfig({ cfIps, onScanComplete, onScanProgress, activeTab, setActiveTab, onAgentBaseUrlChange, onScanStateChange }: IpScannerConfigAndControlProps) {
     const [count, setCount] = useState<string>('50');
     const [threads, setThreads] = useState<string>('16');
-    const [latencyLimit, setLatencyLimit] = useState<string>('500');
+    const [latencyLimit, setLatencyLimit] = useState<string>('300');
     const [countError, setCountError] = useState<string>('');
     const [threadsError, setThreadsError] = useState<string>('');
     const [latencyLimitError, setLatencyLimitError] = useState<string>('');
@@ -137,42 +166,108 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScann
     const { confirm } = useConfirm();
 
     // ---------- 测速方式切换 ----------
-    const [activeTab, setActiveTab] = useState<'browser' | 'local'>('browser');
+
 
     // ---------- 本地 Agent ----------
     const [agentProbe, setAgentProbe] = useState<AgentProbeResult | null>(null);
+    const [existingTask, setExistingTask] = useState<{ taskId: string; done: number; total: number; running: boolean; error?: string } | null>(null);
+    const [stoppingExisting, setStoppingExisting] = useState(false);
+    const recoveryRef = useRef<ScanRecovery | null>(readRecovery());
+    const recoveryAttemptedRef = useRef(false);
+    const [recoveryAvailable, setRecoveryAvailable] = useState(() => !!readRecovery());
+    useEffect(() => {
+        if (recoveryRef.current) onScanComplete([...recoveryRef.current.results]);
+    }, []);
     const [agentChecking, setAgentChecking] = useState(false);
-    // 本地服务端口：保存在浏览器本地，下次自动带出
-    const [agentPort, setAgentPort] = useState<string>(
-        () => localStorage.getItem('LOCAL_AGENT_PORT') || String(DEFAULT_AGENT_PORT)
+    const probeRequestRef = useRef(0);
+    const [agentUrl, setAgentUrl] = useState<string>(
+        () => localStorage.getItem('AGENT_URL') || (localStorage.getItem('LOCAL_AGENT_PORT')
+            ? `http://127.0.0.1:${localStorage.getItem('LOCAL_AGENT_PORT')}` : DEFAULT_AGENT_URL)
     );
     const agentStopRef = useRef(false);
     const agentModeRef = useRef(false);
     // 当前这一轮是否走本地 Agent（需要触发重渲染以隐藏不支持的暂停按钮）
     const [agentActive, setAgentActive] = useState(false);
+    useEffect(() => { onScanStateChange(isScanning || isPreparing || !!existingTask?.running); }, [isScanning, isPreparing, existingTask?.running, onScanStateChange]);
 
     /** 探测本机 127.0.0.1 上的 Agent 服务 */
-    const checkAgent = useCallback(async (port: number, silent = false) => {
+    const checkAgent = useCallback(async (address: string, silent = false) => {
+        const requestId = ++probeRequestRef.current;
         setAgentChecking(true);
         try {
-            const r = await probeLocalAgent(port);
+            const r = await probeLocalAgent(address);
+            if (requestId !== probeRequestRef.current) return;
             setAgentProbe(r);
-            if (r.online && !silent) showToast('已连接到本地 Agent 服务', 'success');
+            if (r.online && !silent) showToast('已连接到 Agent 服务', 'success');
         } catch {
-            setAgentProbe({ online: false, reason: 'offline' });
+            if (requestId === probeRequestRef.current) setAgentProbe({ online: false, reason: 'offline' });
         } finally {
-            setAgentChecking(false);
+            if (requestId === probeRequestRef.current) setAgentChecking(false);
         }
     }, [showToast]);
 
     // 启动 & 端口变更：探测本地服务
     useEffect(() => {
-        void checkAgent(Number(agentPort) || DEFAULT_AGENT_PORT, true);
-    }, [checkAgent, agentPort]);
+        setAgentProbe(null);
+        setExistingTask(null);
+        setAgentChecking(false);
+        if (activeTab !== 'local') {
+            return;
+        }
+        if (!normalizeAgentUrl(agentUrl)) {
+            setAgentProbe({ online: false, reason: 'invalid' });
+            return;
+        }
+        const timer = window.setTimeout(() => void checkAgent(agentUrl, true), 600);
+        return () => { window.clearTimeout(timer); probeRequestRef.current++; };
+    }, [checkAgent, agentUrl, activeTab]);
+
+    // A refreshed page no longer owns the browser's candidate queue. Observe only
+    // the batch still held by the Agent and never start or stop it automatically.
+    useEffect(() => {
+        if (recoveryRef.current || activeTab !== 'local' || isScanning || isPreparing || !agentProbe?.online || !agentProbe.status.running || !agentProbe.status.task) return;
+        const { baseUrl, status } = agentProbe;
+        const taskId = status.task!.taskId;
+        let cancelled = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const poll = async () => {
+            try {
+                const progress = await inspectExistingAgentTask(baseUrl, taskId);
+                if (cancelled) return;
+                setExistingTask({ taskId, done: progress.done, total: progress.total, running: progress.running });
+                if (progress.running) timer = setTimeout(poll, 1000);
+                else setAgentProbe(previous => previous?.online && previous.baseUrl === baseUrl
+                    ? { ...previous, status: { ...previous.status, running: false, task: null } } : previous);
+            } catch (error) {
+                if (!cancelled) setExistingTask({ taskId, done: status.task!.done, total: status.task!.total, running: true, error: error instanceof Error ? error.message : '无法读取任务进度' });
+            }
+        };
+        void poll();
+        return () => { cancelled = true; if (timer) clearTimeout(timer); };
+    }, [activeTab, agentProbe, isScanning, isPreparing]);
+
+    const stopExistingTask = async () => {
+        if (!existingTask?.running || !agentProbe?.online) return;
+        setStoppingExisting(true);
+        try {
+            await stopExistingAgentTask(agentProbe.baseUrl, existingTask.taskId);
+            showToast('已请求停止当前批次', 'success');
+            await checkAgent(agentProbe.baseUrl, true);
+        } catch (error) {
+            showToast(error instanceof Error ? error.message : '停止任务失败，请重新检测服务', 'error');
+            await checkAgent(agentProbe.baseUrl, true);
+        } finally {
+            setStoppingExisting(false);
+        }
+    };
 
     // ---------- 浏览器端测速可用性自检 ----------
     // 浏览器无法为任意 IP 设置 TLS SNI，只能依赖会失效的第三方泛解析域名；
     // 此处用一次真实浏览器测速来验证当前环境是否可用，失败则提示切换到本地测速。
+    useEffect(() => {
+        onAgentBaseUrlChange(agentProbe?.online ? agentProbe.baseUrl : null);
+    }, [agentProbe, onAgentBaseUrlChange]);
+
     const [browserHealthy, setBrowserHealthy] = useState<boolean | null>(null);
     const [browserChecking, setBrowserChecking] = useState(false);
 
@@ -320,10 +415,7 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScann
         return true;
     };
 
-    const prepareTargets = async (
-        countNum: number,
-        useFullIpSpace: boolean,
-    ): Promise<{ targets: string[]; candidateSource?: ScanCandidateSource; resolvedMap?: Record<string, string | null> } | null> => {
+    const prepareTargets = async (): Promise<{ targets: string[]; candidateSource?: ScanCandidateSource & { snapshot(): Ipv4PoolSnapshot }; cidrs?: string[]; resolvedMap?: Record<string, string | null> } | null> => {
         setSourceRows([]);
         setUniqueIpCount(0);
         setGrossIpCount(0);
@@ -345,7 +437,7 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScann
             }
 
             const sources = configuredSources
-                .map(source => source.replace(/^\uFEFF/, '').trim())
+                .map(source => source.replace(/^﻿/, '').trim())
                 .filter(source => source !== '' && !source.startsWith('#'));
             if (sources.length === 0) return null;
 
@@ -461,15 +553,7 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScann
             return null;
         }
         const candidateSource = createRandomIpv4CandidatePool(cidrsToUse);
-        if (useFullIpSpace) return { targets: [], candidateSource };
-
-        const targets: string[] = [];
-        while (targets.length < countNum) {
-            const target = candidateSource.next();
-            if (target === undefined) break;
-            targets.push(target);
-        }
-        return { targets };
+        return { targets: [], candidateSource, cidrs: cidrsToUse };
     };
 
     // ---------- 本地 Agent 测速 ----------
@@ -491,11 +575,11 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScann
      * 把页面已有的靶标字符串解析成 Agent 需要的 {host, ip, port}。
      * 域名源用 DoH 已解析出的 IP 去连接，但 host 保留域名，与浏览器端行为一致。
      */
-    const buildAgentTargets = (
-        rawTargets: string[],
+    const buildAgentTarget = (
+        raw: string,
         resolvedMap?: Record<string, string | null>,
         defaultPort = 443
-    ) => rawTargets.map((raw) => {
+    ) => {
         let host = raw;
         let port = defaultPort;
         const lastColon = raw.lastIndexOf(':');
@@ -511,79 +595,38 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScann
         if (port === 0) port = 443;
         const ip = (resolvedMap && resolvedMap[raw]) || host;
         return { host, ip, port };
-    });
-
-    /** 通过本地 Agent 执行测速：下发参数 -> 轮询进度 -> 汇总回传 */
-    const runAgentScan = async (
-        targets: { host: string; ip: string; port: number }[],
-        threadsNum: number,
-        latencyLimitNum: number,
-        onProgress: (r: ScanResult) => void,
-    ): Promise<ScanResult[]> => {
-        if (!agentProbe?.online) throw new Error('本地 Agent 未连接');
-        const base = agentProbe.baseUrl;
-
-        await startAgentScan(base, {
-            targets,
-            threads: threadsNum,
-            timeoutMs: 2500,
-            latencyLimit: latencyLimitNum,
-            source: ipSource,
-        });
-
-        let since = 0;
-        let lastDone = -1;
-        let stallTicks = 0;
-        const acc: ScanResult[] = [];
-
-        while (!agentStopRef.current) {
-            const p = await fetchAgentProgress(base, since);
-            since += p.count;
-            for (const r of p.results) {
-                if (agentStopRef.current) break;
-                const sr = toScanResult(r);
-                acc.push(sr);
-                onProgress(sr);
-            }
-
-            if (agentStopRef.current || !p.running) break;
-
-            // 卡死保护：连续 60 秒没有任何进展则放弃
-            if (p.done === lastDone) {
-                if (++stallTicks > 150) throw new Error('本地 Agent 长时间无进展，已放弃等待');
-            } else {
-                lastDone = p.done;
-                stallTicks = 0;
-            }
-            await new Promise((r) => setTimeout(r, 400));
-        }
-
-        return acc.filter((r) => r.isAvailable).sort((a, b) => a.latency - b.latency);
     };
 
-    const handleScan = async () => {
+    const handleScan = async (recovery?: ScanRecovery) => {
+        if (!recovery && activeTab === 'local' && (agentProbe?.online && agentProbe.status.running || existingTask?.running)) return;
         cancelPreparingRef.current = false;
         scanStopRequestedRef.current = false;
         agentStopRef.current = false;
 
-        const resultsFound: ScanResult[] = [];
+        const resultsFound: ScanResult[] = recovery ? [...recovery.results] : [];
         let scanStarted = false;
-        const val = validateInputs();
+        const val = recovery ? { countNum: recovery.count, threadsNum: recovery.threads, latencyLimitNum: recovery.latencyLimit } : validateInputs();
         if (!val) return;
+        if (recovery && recovery.results.length >= val.countNum) agentStopRef.current = true;
 
         setScanOutcome(null);
         let candidatePoolCount = 0;
-        let scanAttemptCount = 0;
+        let scanAttemptCount = recovery?.progress ?? 0;
+        let mismatchCount = recovery?.mismatch ?? 0;
+        let failureCount = recovery?.failures ?? 0;
         setIsPreparing(true);
         try {
-            const shouldContinue = await checkGeoLocation();
+            if (activeTab === 'local' && !agentProbe?.online) throw new Error('Agent 未连接');
+            const shouldContinue = recovery ? true : await checkGeoLocation();
             if (!shouldContinue || cancelPreparingRef.current) {
                 setIsPreparing(false);
                 return;
             }
 
-            const browserScanWillRun = activeTab !== 'local' || agentProbe?.online !== true;
-            const prepared = await prepareTargets(val.countNum, browserScanWillRun && ipSource !== 'third');
+            const prepared = recovery ? {
+                targets: recovery.targets ?? [], cidrs: recovery.cidrs, resolvedMap: recovery.resolvedMap,
+                candidateSource: recovery.cidrs ? createRandomIpv4CandidatePool(recovery.cidrs, recovery.pool) : undefined,
+            } : await prepareTargets();
             if (!prepared || cancelPreparingRef.current) {
                 setIsPreparing(false);
                 if (!cancelPreparingRef.current) {
@@ -614,26 +657,33 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScann
                 return;
             }
 
-            const scanPort = selectedPort === 'random' ? 0 : selectedPort;
+            const effectivePort = recovery?.selectedPort ?? selectedPort;
+            const effectiveSource = recovery?.source ?? ipSource;
+            const scanPort = effectivePort === 'random' ? 0 : effectivePort;
             const targetAvailableCount = val.countNum;
             const candidates = prepared.targets;
             candidatePoolCount = candidateCount;
-            const scanColos = new Set(selectedColos);
+            const scanColos = new Set(recovery?.colos ?? selectedColos);
             setActiveScanColos(scanColos);
 
-            onScanComplete([]);
-            setProgress(0);
-            setSuccessCount(0);
-            setRegionMismatchCount(0);
-            setFailCount(0);
+            if (recovery) {
+                setCount(String(recovery.count)); setThreads(String(recovery.threads)); setLatencyLimit(String(recovery.latencyLimit));
+                setSelectedPort(recovery.selectedPort); setIpSource(recovery.source); setSelectedColos(new Set(recovery.colos));
+                setSelectedProviderId(recovery.providerId ?? '');
+            }
+            onScanComplete([...resultsFound]);
+            setProgress(scanAttemptCount);
+            setSuccessCount(resultsFound.length);
+            setRegionMismatchCount(mismatchCount);
+            setFailCount(failureCount);
             setTotal(candidatePoolCount);
             setIsPreparing(false);
             setIsScanning(true);
-            setStartTime(Date.now());
+            setStartTime(recovery?.startedAt ?? Date.now());
             setNow(Date.now());
             scanStarted = true;
 
-            const agentReady = activeTab === 'local' && agentProbe?.online === true;
+            const agentReady = activeTab === 'local';
             agentModeRef.current = agentReady;
             setAgentActive(agentReady);
 
@@ -647,22 +697,21 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScann
                     onScanProgress([...resultsFound]);
                     if (agentReady && resultsFound.length >= targetAvailableCount && !agentStopRef.current) {
                         agentStopRef.current = true;
-                        if (agentProbe?.online) void stopAgentScan(agentProbe.baseUrl);
                     }
                 } else if (result.isAvailable) {
-                    setRegionMismatchCount(count => count + 1);
+                    setRegionMismatchCount(++mismatchCount);
                 } else {
-                    setFailCount(failures => failures + 1);
+                    setFailCount(++failureCount);
                 }
             };
 
             const assignPort = (target: string) => {
                 const randomPort = CLOUDFLARE_HTTPS_PORTS[Math.floor(Math.random() * CLOUDFLARE_HTTPS_PORTS.length)];
-                return assignScanPort(target, ipSource, selectedPort, randomPort);
+                return assignScanPort(target, effectiveSource, effectivePort, randomPort);
             };
             const scanTargets = prepared.candidateSource
                 ? undefined
-                : candidates.map(assignPort);
+                : recovery ? candidates : candidates.map(assignPort);
             const scanCandidateSource: ScanCandidateSource | undefined = prepared.candidateSource
                 ? {
                     total: prepared.candidateSource.total,
@@ -684,8 +733,47 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScann
             await new Promise(resolve => setTimeout(resolve, 0));
 
             if (agentReady) {
-                const agentTargets = buildAgentTargets(scanTargets ?? [], scanResolvedMap, scanPort);
-                await runAgentScan(agentTargets, val.threadsNum, val.latencyLimitNum, onProgress);
+                if (!agentProbe?.online) throw new Error('Agent 未连接');
+                let targetIndex = recovery?.targetIndex ?? 0;
+                const checkpoint: ScanRecovery = recovery ?? {
+                    version: 1, baseUrl: agentProbe.baseUrl, cidrs: prepared.cidrs,
+                    pool: prepared.candidateSource?.snapshot(), targets: scanTargets,
+                    resolvedMap: scanResolvedMap, targetIndex: 0, pending: null,
+                    count: val.countNum, threads: val.threadsNum, latencyLimit: val.latencyLimitNum,
+                    source: effectiveSource, selectedPort: effectivePort, providerId: selectedProviderId, colos: [...scanColos],
+                    total: candidatePoolCount, progress: 0, mismatch: 0, failures: 0,
+                    results: [], startedAt: Date.now(),
+                };
+                writeRecovery(checkpoint);
+                recoveryRef.current = checkpoint;
+                setRecoveryAvailable(true);
+                await scanWithAgent({
+                    baseUrl: agentProbe.baseUrl,
+                    nextTarget: () => {
+                        const raw = scanCandidateSource ? scanCandidateSource.next() : scanTargets?.[targetIndex++];
+                        return raw === undefined ? undefined : buildAgentTarget(raw, scanResolvedMap, scanPort);
+                    },
+                    threads: val.threadsNum,
+                    latencyLimit: val.latencyLimitNum,
+                    source: effectiveSource,
+                    shouldStop: () => agentStopRef.current,
+                    onProgress: result => onProgress(toScanResult(result)),
+                    resumeBatch: checkpoint.pending?.taskId ? { taskId: checkpoint.pending.taskId, since: checkpoint.pending.since } : undefined,
+                    onBatchPrepared: () => {
+                        checkpoint.pool = prepared.candidateSource?.snapshot();
+                        checkpoint.targetIndex = targetIndex;
+                        checkpoint.pending = { taskId: null, since: 0 };
+                        writeRecovery(checkpoint);
+                    },
+                    onBatchStarted: taskId => { checkpoint.pending = { taskId, since: 0 }; writeRecovery(checkpoint); },
+                    onBatchResult: since => {
+                        checkpoint.pending = { taskId: checkpoint.pending!.taskId, since };
+                        checkpoint.progress = scanAttemptCount; checkpoint.mismatch = mismatchCount;
+                        checkpoint.failures = failureCount; checkpoint.results = [...resultsFound];
+                        writeRecovery(checkpoint);
+                    },
+                    onBatchFinished: () => { checkpoint.pending = null; writeRecovery(checkpoint); },
+                });
             } else {
                 const scanner = new BatchScanner(
                     scanCandidateSource ?? scanTargets ?? [],
@@ -712,6 +800,12 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScann
             setNow(Date.now());
             setIsScanning(false);
             onScanComplete(sortedResults);
+            if (agentReady) {
+                try { sessionStorage.setItem('kgcfip.scanResults', JSON.stringify(sortedResults)); }
+                catch { throw new Error('无法保存扫描结果，请检查浏览器存储空间'); }
+                sessionStorage.removeItem(RECOVERY_KEY); recoveryRef.current = null; setRecoveryAvailable(false);
+                if (agentProbe?.online) void checkAgent(agentProbe.baseUrl, true);
+            }
 
             const reachedTarget = resultsFound.length >= targetAvailableCount;
             const outcomeKind: ScanOutcomeKind = reachedTarget
@@ -721,7 +815,7 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScann
                 ? `已达到目标，找到 ${targetAvailableCount} 个符合条件的 IP`
                 : scanStopRequestedRef.current
                     ? `已手动停止，当前找到 ${resultsFound.length}/${targetAvailableCount} 个符合条件的 IP`
-                    : `预加载的 ${candidatePoolCount} 个候选已测完，找到 ${resultsFound.length}/${targetAvailableCount} 个符合条件的 IP`;
+                    : ` ${candidatePoolCount} 个候选已测完，找到 ${resultsFound.length}/${targetAvailableCount} 个符合条件的 IP`;
             setScanOutcome({
                 kind: outcomeKind,
                 message,
@@ -752,7 +846,27 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScann
                 requested: val.countNum,
             });
             showToast(message, 'error');
+            if (activeTab === 'local' && agentProbe?.online) void checkAgent(agentProbe.baseUrl, true);
         }
+    };
+
+    useEffect(() => {
+        const recovery = recoveryRef.current;
+        if (!recovery || recoveryAttemptedRef.current || activeTab !== 'local' || !agentProbe?.online || agentProbe.baseUrl !== recovery.baseUrl) return;
+        recoveryAttemptedRef.current = true;
+        onScanComplete([...recovery.results]);
+        if (recovery.pending && !recovery.pending.taskId) {
+            showToast('刷新时任务正在提交，无法确认 Agent 任务归属；请先检测并停止当前批次', 'error');
+            return;
+        }
+        void handleScan(recovery);
+    }, [activeTab, agentProbe]);
+
+    const discardRecovery = () => {
+        sessionStorage.removeItem(RECOVERY_KEY);
+        recoveryRef.current = null;
+        setRecoveryAvailable(false);
+        if (agentProbe?.online) void checkAgent(agentProbe.baseUrl, true);
     };
 
     const handleStopScan = () => {
@@ -761,7 +875,6 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScann
         setIsPaused(false);
         if (agentModeRef.current && agentProbe?.online) {
             agentStopRef.current = true;
-            void stopAgentScan(agentProbe.baseUrl);
         }
         if (scannerRef.current) {
             scannerRef.current.stop();
@@ -796,13 +909,13 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScann
     }, [isScanning, isPaused]);
 
     return (
-        <div className="bg-white dark:bg-gray-800 shadow-md rounded-lg p-6 mb-8">
-            <div className="flex items-center gap-3 mb-4">
-                <Gauge className="w-7 h-7 text-purple-500" />
-                <h2 className="text-2xl font-semibold text-gray-700 dark:text-gray-200">IP优选测速</h2>
+        <div className="scan-config dashboard-card bg-white dark:bg-gray-800 rounded-2xl p-5 sm:p-8 mb-5">
+            <div className="flex items-center gap-3 mb-6">
+                <span className="dashboard-icon"><Gauge className="w-5 h-5" /></span>
+                <div><h2 className="text-lg font-semibold text-slate-800 dark:text-gray-100">IP 优选测速</h2><p className="text-xs text-slate-400 mt-1">配置扫描条件，寻找更快的节点</p></div>
             </div>
             
-            <div className="grid grid-cols-1 gap-4 mb-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
+            <div className="grid grid-cols-2 gap-x-5 gap-y-5 mb-5">
                 <div>
                     <label htmlFor="ip-source" className="block text-gray-700 dark:text-gray-300 text-sm font-bold mb-1">IP来源:</label>
                     <select
@@ -822,9 +935,9 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScann
                     >
                         <option value="cf">CF官方IP</option>
                         <option value="cm">CM整理IP</option>
+                        <option value="third">第三方 IP/域名源</option>
                         {ipSource === 'custom' && !selectedProvider && <option value={`provider:${selectedProviderId}`} disabled>服务商已删除，请重新选择</option>}
                         {customProviders.map(provider => <option key={provider.id} value={`provider:${provider.id}`}>{provider.name}</option>)}
-                        <option value="third">第三方 IP/域名源</option>
                     </select>
                 </div>
                 <div>
@@ -894,7 +1007,7 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScann
                 <ThirdPartySource compact hidden={ipSource !== 'third'} />
             </div>
 
-            <div className="mb-4 grid gap-4 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-end">
+            <div className="mb-4 grid gap-4">
                 <div>
                 <label id="scan-region-label" className="mb-1 block text-sm font-semibold text-gray-700 dark:text-gray-300">扫描地区:</label>
                 <div className="relative" ref={regionPickerRef}>
@@ -909,7 +1022,6 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScann
                     >
                         <MapPin className="h-4 w-4 flex-none text-purple-600 dark:text-purple-300" />
                         <span className="min-w-0 flex-1 truncate">{selectedRegionLabel}</span>
-                        {selectedColos.size > 0 && <span className="flex-none text-xs text-gray-500 dark:text-gray-400">{selectedColos.size} 个机房</span>}
                         <ChevronDown className={`h-4 w-4 flex-none text-gray-400 transition-transform ${isRegionPickerOpen ? 'rotate-180' : ''}`} />
                     </button>
 
@@ -917,7 +1029,7 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScann
                         <div
                             id="scan-region-picker"
                             aria-label="地区筛选选项"
-                            className="absolute left-0 z-40 mt-1 w-full max-w-[calc(100vw-3rem)] overflow-hidden rounded-lg border border-gray-200 bg-white shadow-xl dark:border-gray-600 dark:bg-gray-800 sm:w-[42rem]"
+                            className="mt-2 w-full overflow-hidden rounded-lg border border-gray-200 bg-white shadow-sm dark:border-gray-600 dark:bg-gray-800"
                         >
                             <div className="space-y-3 border-b border-gray-200 p-3 dark:border-gray-700">
                                 <div className="relative">
@@ -932,15 +1044,17 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScann
                                     />
                                 </div>
                                 <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
-                                    <button
-                                        type="button"
-                                        onClick={() => setSelectedColos(new Set())}
-                                        disabled={selectedColos.size === 0}
-                                        className="rounded px-2.5 py-1.5 font-medium text-purple-700 hover:bg-purple-50 disabled:cursor-not-allowed disabled:text-gray-400 dark:text-purple-300 dark:hover:bg-purple-900/30 dark:disabled:text-gray-500"
-                                    >
-                                        不限地区
-                                    </button>
-                                    <span className="text-xs text-gray-500 dark:text-gray-400">已选 {selectedColos.size} 个机房</span>
+                                    <div className="flex flex-wrap items-center gap-1">
+                                        <button type="button" onClick={() => setSelectedColos(previous => new Set([...previous, ...REGION_GROUPS.flatMap(group => group.colos)]))}
+                                            className="rounded px-2.5 py-1.5 font-medium text-purple-700 hover:bg-purple-50 dark:text-purple-300 dark:hover:bg-purple-900/30">
+                                            全选全部机房
+                                        </button>
+                                        <button type="button" onClick={() => setSelectedColos(new Set())} disabled={selectedColos.size === 0}
+                                            className="rounded px-2.5 py-1.5 font-medium text-gray-600 hover:bg-gray-100 disabled:cursor-not-allowed disabled:text-gray-400 dark:text-gray-300 dark:hover:bg-gray-700 dark:disabled:text-gray-500">
+                                            清空
+                                        </button>
+                                    </div>
+                                    <span className="text-xs text-gray-500 dark:text-gray-400">{selectedColos.size === 0 ? '不限地区' : `已选 ${selectedColos.size} 个机房`}</span>
                                 </div>
                             </div>
 
@@ -1019,12 +1133,12 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScann
                     )}
                 </div>
                 </div>
-                <div className="flex w-fit max-w-full items-center rounded-md border border-gray-200 bg-gray-100 p-1 dark:border-gray-700 dark:bg-gray-700" role="group" aria-label="测速方式">
+                <div className="flex w-full max-w-full items-center rounded-lg bg-slate-100 p-1 dark:bg-gray-700" role="group" aria-label="测速方式">
                     <button
                         type="button"
                         onClick={() => setActiveTab('browser')}
                         disabled={isScanning || isPreparing}
-                        className={`rounded px-3 py-2 text-sm font-medium transition-colors disabled:cursor-not-allowed ${activeTab === 'browser'
+                        className={`flex-1 rounded-md px-3 py-2 text-sm font-medium transition-colors disabled:cursor-not-allowed ${activeTab === 'browser'
                             ? 'bg-white text-gray-900 shadow-sm dark:bg-gray-900 dark:text-white'
                             : 'text-gray-600 hover:text-gray-900 dark:text-gray-300 dark:hover:text-white'
                             }`}
@@ -1035,12 +1149,12 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScann
                         type="button"
                         onClick={() => setActiveTab('local')}
                         disabled={isScanning || isPreparing}
-                        className={`rounded px-3 py-2 text-sm font-medium transition-colors disabled:cursor-not-allowed ${activeTab === 'local'
+                        className={`flex-1 rounded-md px-3 py-2 text-sm font-medium transition-colors disabled:cursor-not-allowed ${activeTab === 'local'
                             ? 'bg-white text-gray-900 shadow-sm dark:bg-gray-900 dark:text-white'
                             : 'text-gray-600 hover:text-gray-900 dark:text-gray-300 dark:hover:text-white'
                             }`}
                     >
-                        本地测速
+                        Agent 测速
                     </button>
                 </div>
             </div>
@@ -1057,8 +1171,7 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScann
                             <div className="flex items-start gap-2.5 rounded-lg border border-green-200 dark:border-green-700/50 bg-green-50 dark:bg-green-900/20 px-4 py-3">
                                 <CheckCircle2 className="w-4 h-4 text-green-500 flex-none mt-0.5" />
                                 <div className="text-sm text-green-800 dark:text-green-300">
-                                    <p>当前环境的浏览器测速可用。</p>
-                                    <p className="mt-1">可直接点击下方「开始测试（浏览器）」进行测速。</p>
+                                    <p>浏览器测速已就绪</p>
                                 </div>
                             </div>
                         )}
@@ -1068,12 +1181,12 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScann
                                 <div className="text-sm text-orange-800 dark:text-orange-300">
                                     <p>当前环境的浏览器测速不可用（测速地址无法解析或连接失败）。</p>
                                     <p className="mt-1">
-                                        建议使用「本地测速」：在本机运行 Agent 后，页面参数会原样下发到本机执行，结果更稳定。
+                                        建议使用「Agent 测速」：连接本地或远程 Agent 后执行测试。
                                         <button
                                             onClick={() => setActiveTab('local')}
                                             className="ml-1 inline-flex items-center gap-1 text-orange-700 dark:text-orange-200 font-medium underline underline-offset-2 hover:opacity-80"
                                         >
-                                            切换到本地测速 →
+                                            切换到 Agent 测速 →
                                         </button>
                                     </p>
                                 </div>
@@ -1086,12 +1199,18 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScann
                         <div className="flex items-center justify-between gap-3 px-4 py-3 bg-gray-50 dark:bg-gray-900/40">
                             <div className="flex items-center gap-2 min-w-0 flex-wrap">
                                 <Cpu className="w-5 h-5 text-teal-500 flex-none" />
-                                <span className="font-medium text-gray-700 dark:text-gray-200">本地 Agent 测速</span>
+                                <span className="font-medium text-gray-700 dark:text-gray-200">Agent 服务</span>
                                 {agentProbe === null && (
                                     <span className="px-2 py-0.5 text-xs rounded-full bg-gray-200 text-gray-600 dark:bg-gray-700 dark:text-gray-300">未检测</span>
                                 )}
                                 {agentProbe && !agentProbe.online && agentProbe.reason === 'offline' && (
-                                    <span className="px-2 py-0.5 text-xs rounded-full bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300">未启动</span>
+                                    <span className="px-2 py-0.5 text-xs rounded-full bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300">连接失败</span>
+                                )}
+                                {agentProbe && !agentProbe.online && agentProbe.reason === 'occupied' && (
+                                    <span className="px-2 py-0.5 text-xs rounded-full bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300">地址不是 Agent 服务</span>
+                                )}
+                                {agentProbe && !agentProbe.online && agentProbe.reason === 'invalid' && (
+                                    <span className="px-2 py-0.5 text-xs rounded-full bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300">地址格式无效</span>
                                 )}
                                 {agentProbe?.online && (
                                     <span className="px-2 py-0.5 text-xs rounded-full bg-green-100 text-green-700 dark:bg-green-900/40 dark:text-green-300">
@@ -1104,8 +1223,8 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScann
                             </div>
 
                             <button
-                                onClick={() => void checkAgent(Number(agentPort) || DEFAULT_AGENT_PORT)}
-                                disabled={agentChecking || isScanning}
+                                onClick={() => void checkAgent(agentUrl)}
+                                disabled={agentChecking || isScanning || isPreparing}
                                 className="flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md bg-teal-600 text-white hover:bg-teal-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex-none"
                             >
                                 <RefreshCw className={`w-3 h-3 ${agentChecking ? 'animate-spin' : ''}`} />
@@ -1114,51 +1233,62 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScann
                         </div>
 
                         <div className="px-4 py-3">
-                            {/* 本地服务端口设置（保存在浏览器本地） */}
-                            <div className="flex items-center gap-2 mb-3">
-                                <label htmlFor="agent-port" className="text-xs text-gray-600 dark:text-gray-400 flex-none">本地服务端口</label>
+                            <div className="mb-3">
+                                <label htmlFor="agent-url" className="mb-1.5 block text-sm text-gray-600 dark:text-gray-400">Agent 服务地址</label>
                                 <input
-                                    id="agent-port"
-                                    type="text"
-                                    inputMode="numeric"
-                                    value={agentPort}
+                                    id="agent-url"
+                                    type="url"
+                                    value={agentUrl}
                                     onChange={(e) => {
-                                        const v = e.target.value.replace(/[^\d]/g, '').slice(0, 5);
-                                        setAgentPort(v);
-                                        localStorage.setItem('LOCAL_AGENT_PORT', v);
+                                        const value = e.target.value;
+                                        probeRequestRef.current++;
+                                        setAgentProbe(null);
+                                        onAgentBaseUrlChange(null);
+                                        setAgentUrl(value);
+                                        localStorage.setItem('AGENT_URL', value);
                                     }}
-                                    placeholder={String(DEFAULT_AGENT_PORT)}
-                                    className="w-24 px-2.5 py-1.5 text-xs font-mono rounded border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 text-gray-800 dark:text-gray-100 focus:ring-2 focus:ring-teal-500 focus:border-transparent outline-none disabled:opacity-50"
-                                    disabled={isScanning || agentChecking}
+                                    placeholder={DEFAULT_AGENT_URL}
+                                    className="w-full px-3 py-2 text-sm font-mono rounded border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 text-gray-800 dark:text-gray-100 focus:ring-2 focus:ring-teal-500 focus:border-transparent outline-none disabled:opacity-50"
+                                    disabled={isScanning || isPreparing}
                                 />
-                                <span className="text-xs text-gray-400 dark:text-gray-500">默认 {DEFAULT_AGENT_PORT}</span>
+                                <p className="mt-1.5 text-xs text-gray-500 dark:text-gray-400">本机：{DEFAULT_AGENT_URL}；远程：填写完整的 HTTP 或 HTTPS 地址和端口。</p>
                             </div>
 
                             {!agentProbe?.online && (
                                 <>
                                     <p className="text-sm text-gray-600 dark:text-gray-300 mb-2">
-                                        本机 Agent 未运行，请按以下步骤启动：
+                                        请启动 Go 版 Agent，然后连接服务：
                                     </p>
                                     <ol className="list-decimal list-inside space-y-1.5 text-sm text-gray-600 dark:text-gray-400 mb-3">
-                                        <li>
-                                            下载并解压 <a href="/local-agent.zip" download className="text-teal-600 dark:text-teal-400 hover:underline font-medium">local-agent.zip</a>（需先安装
-                                            <a href="https://nodejs.org/" target="_blank" rel="noreferrer" className="text-teal-600 dark:text-teal-400 hover:underline"> Node.js</a>，16 及以上版本）
-                                        </li>
-                                        <li>
-                                            进入解压后的文件夹，执行 <code className="px-1 rounded bg-gray-100 dark:bg-gray-700 text-xs">node agent.js</code>
-                                            （Windows 双击 <code className="px-1 rounded bg-gray-100 dark:bg-gray-700 text-xs">start.bat</code>即可启动）
-                                        </li>
-                                        <li>确认端口与本地 <code className="px-1 rounded bg-gray-100 dark:bg-gray-700 text-xs">config.json</code> 的 listenPort 一致，再点「检测服务」</li>
+                                        <li>运行已编译的 Go 版 Agent（Windows 为 <code className="px-1 rounded bg-gray-100 dark:bg-gray-700 text-xs">kgcfip-agent.exe</code>）。</li>
+                                        <li>确认地址和端口与 Agent 一致，本机默认端口 {DEFAULT_AGENT_PORT}。</li>
+                                        <li>远程访问时，Agent 需监听可访问的地址；HTTPS 网页连接远程 Agent 需要 HTTPS。</li>
+                                        <li>Agent 没有身份验证，远程使用时请通过受保护的代理或私有网络访问。</li>
+                                        <li>点击「检测服务」，连接成功后即可开始测速。</li>
                                     </ol>
                                 </>
+                            )}
+                            {existingTask && (
+                                <div role="status" className="mt-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-900/20 dark:text-amber-200">
+                                    <p className="font-medium">{existingTask.running ? `Agent 当前批次：${existingTask.done} / ${existingTask.total}` : `Agent 当前批次已结束：${existingTask.done} / ${existingTask.total}`}</p>
+                                    <p className="mt-1">页面刷新后无法恢复之前的完整扫描和结果。当前批次结束后可重新开始；此任务也可能来自其他页面。</p>
+                                    {existingTask.error && <p className="mt-1">{existingTask.error}，请重新检测服务。</p>}
+                                    {existingTask.running && <button type="button" onClick={() => void stopExistingTask()} disabled={stoppingExisting} className="mt-2 rounded-md border border-amber-400 px-3 py-1.5 font-medium hover:bg-amber-100 disabled:opacity-50 dark:hover:bg-amber-900/40">{stoppingExisting ? '正在停止…' : '停止当前批次'}</button>}
+                                </div>
+                            )}
+                            {recoveryAvailable && !isScanning && !isPreparing && (
+                                <div role="status" className="mt-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-900/20 dark:text-amber-200">
+                                    <p>存在未完成的扫描记录。连接原 Agent 后会尝试恢复；如果任务已丢失或提交状态不明确，可放弃续扫，已显示的结果会保留。</p>
+                                    <button type="button" onClick={discardRecovery} className="mt-2 rounded-md border border-amber-400 px-3 py-1.5 font-medium hover:bg-amber-100 dark:hover:bg-amber-900/40">放弃续扫</button>
+                                </div>
                             )}
                         </div>
                     </div>
                 )}
             </div>
 
-            <div className="mb-4 flex justify-center" >
-                <button onClick={handleScan} disabled={isScanning || isPreparing || (activeTab === 'local' && !agentProbe?.online)} className="flex items-center bg-purple-600 text-white font-bold py-2 px-4 rounded-md hover:bg-purple-700 transition-colors disabled:bg-gray-400 disabled:cursor-not-allowed">
+            <div className="mb-2 flex justify-center" >
+                <button onClick={() => void handleScan()} disabled={isScanning || isPreparing || (activeTab === 'local' && (!agentProbe?.online || agentProbe.status.running || !!existingTask?.running || !!recoveryRef.current))} className="flex flex-1 justify-center items-center bg-indigo-600 text-white font-semibold py-3 px-4 rounded-lg hover:bg-indigo-700 transition-colors disabled:bg-gray-400 disabled:cursor-not-allowed">
                     {isPreparing ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <Play className="w-4 h-4 mr-2" />}
                     {isPreparing
                         ? (ipSource === 'third' && prepareTotal > 0
@@ -1167,7 +1297,7 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScann
                             : isScanning
                                 ? `测试中... (${progress}/${total})`
                                 : (activeTab === 'local'
-                                    ? (agentProbe?.online ? '开始测试（本地 Agent）' : '本地 Agent 未连接')
+                                    ? (agentProbe?.online ? (agentProbe.status.running || existingTask?.running ? 'Agent 正在执行任务' : '开始测试（Agent）') : 'Agent 未连接')
                                     : '开始测试（浏览器）')}
                 </button>
                 {isPreparing && (
@@ -1191,7 +1321,7 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScann
                 const elapsedSec = startTime ? Math.floor((endRef - startTime) / 1000) : 0;
                 const requestedCount = Math.max(1, parseInt(count, 10) || 1);
                 const isFinished = !isScanning && scanOutcome !== null;
-                const percent = isFinished ? 100 : Math.min(100, Math.round((successCount / requestedCount) * 100));
+                const percent = Math.min(100, Math.round((successCount / requestedCount) * 100));
                 const fmt = (s: number) => {
                     const m = Math.floor(s / 60);
                     const sec = s % 60;
@@ -1220,8 +1350,8 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScann
                                     </button>
                                 ) : agentActive ? (
                                     <span
-                                        aria-label="本地 Agent 模式不支持暂停"
-                                        title="本地 Agent 模式暂不支持暂停，可使用「停止测试」"
+                                        aria-label="Agent 模式不支持暂停"
+                                        title="Agent 模式暂不支持暂停，可使用「停止测试」"
                                         className="flex h-9 w-9 cursor-not-allowed items-center justify-center rounded-md bg-gray-100 text-gray-300 dark:bg-gray-700 dark:text-gray-500"
                                     >
                                         <Pause className="w-4 h-4" />
@@ -1237,16 +1367,6 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress }: IpScann
                                         <Pause className="w-4 h-4" />
                                     </button>
                                 )}
-                                <button
-                                    type="button"
-                                    onClick={handleStopScan}
-                                    disabled={isStopping}
-                                    aria-label="停止测试"
-                                    title="停止测试"
-                                    className="flex h-9 w-9 items-center justify-center rounded-md bg-red-100 text-red-700 hover:bg-red-200 dark:bg-red-900/50 dark:text-red-300 dark:hover:bg-red-800/50 disabled:cursor-not-allowed disabled:opacity-50"
-                                >
-                                    <Square className="w-4 h-4" />
-                                </button>
                             </div>}
                         </div>
                         <div

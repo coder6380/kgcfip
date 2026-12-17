@@ -1,24 +1,23 @@
+import { isDomainName, resolveDomainToIp } from './scanner.ts';
+
 /**
- * 本地 Agent 服务客户端
- * ------------------------------------------------------------------
- * 网页直接连本机 127.0.0.1 上的 Agent 服务下发测速任务、轮询进度、取回结果，
- * 不经任何服务端中转，因此页面上的参数可以原样下发给本机执行。
- *
- * 网页与本地服务之间无需令牌：localhost / 127.0.0.1 仅本机可达，不存在
- * 跨网络泄露风险。
- *
- * 浏览器兼容性说明：
- *   HTTPS 页面请求 http://127.0.0.1 属于"混合内容"，但 W3C 规范与
- *   Chrome / Edge / Firefox 均把 localhost 与 127.0.0.1 视为
- *   "潜在可信来源"，对此类请求放行。Safari 较严格，若被拦截，
- *   可改用 http 方式访问本站点。
+ * Agent 服务客户端。网页直接连接配置的本地或远程 Agent。
  */
 
-/** Agent 默认端口（与本地服务 listenPort 一致；被占用时服务会自动 +1） */
-export const DEFAULT_AGENT_PORT = 15888;
+/** Agent 默认端口；须与本地服务的监听端口一致 */
+export const DEFAULT_AGENT_PORT = 23456;
+export const DEFAULT_AGENT_URL = `http://127.0.0.1:${DEFAULT_AGENT_PORT}`;
 
-/** 探测时向后尝试的端口数量（服务端口被占用会自动 +1，故多探几个以保证命中） */
-const PROBE_PORT_RANGE = 10;
+export function normalizeAgentUrl(value: string): string | null {
+    try {
+        const url = new URL(value.trim());
+        if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password ||
+            url.pathname !== '/' || url.search || url.hash) return null;
+        return url.origin;
+    } catch {
+        return null;
+    }
+}
 
 export interface AgentStatus {
     ok: boolean;
@@ -70,7 +69,7 @@ export interface AgentScanPayload {
 
 export type AgentProbeResult =
     | { online: true; baseUrl: string; status: AgentStatus }
-    | { online: false; reason: 'offline' | 'occupied' };
+    | { online: false; reason: 'offline' | 'occupied' | 'invalid' };
 
 // ==================================================================
 // 基础请求封装
@@ -85,7 +84,7 @@ async function agentFetch(
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
         const headers: Record<string, string> = {
-            'Content-Type': 'application/json',
+            ...(init.body ? { 'Content-Type': 'application/json' } : {}),
             ...(init.headers as Record<string, string> | undefined),
         };
         return await fetch(`${baseUrl}${path}`, { ...init, headers, signal: controller.signal });
@@ -97,26 +96,19 @@ async function agentFetch(
 // ==================================================================
 // 探测本地服务是否在线
 // ==================================================================
-export async function probeLocalAgent(port: number = DEFAULT_AGENT_PORT): Promise<AgentProbeResult> {
-    // 从用户设置的端口开始，依次向后探测（服务端口被占用会自动 +1）
-    const attempts = Array.from({ length: PROBE_PORT_RANGE }, (_, i) => port + i).map(async (p) => {
-        const baseUrl = `http://127.0.0.1:${p}`;
-        try {
-            const res = await agentFetch(baseUrl, '/status', { method: 'GET' }, 2500);
-            if (!res.ok) return null;
-            const status = (await res.json()) as AgentStatus;
-            if (!status || status.service !== 'kgcfip-agent') return null;
-            return { baseUrl, status };
-        } catch {
-            return null;
-        }
-    });
-
-    const settled = await Promise.all(attempts);
-    const hit = settled.find((x): x is { baseUrl: string; status: AgentStatus } => !!x);
-    if (!hit) return { online: false, reason: 'offline' };
-
-    return { online: true, baseUrl: hit.baseUrl, status: hit.status };
+export async function probeLocalAgent(address: string | number = DEFAULT_AGENT_URL): Promise<AgentProbeResult> {
+    const input = typeof address === 'number' ? `http://127.0.0.1:${address}` : address;
+    const baseUrl = normalizeAgentUrl(input);
+    if (!baseUrl) return { online: false, reason: 'invalid' };
+    try {
+        const res = await agentFetch(baseUrl, '/status', { method: 'GET' }, 2500);
+        if (!res.ok) return { online: false, reason: 'offline' };
+        const status = (await res.json()) as AgentStatus;
+        if (!status || status.service !== 'kgcfip-agent') return { online: false, reason: 'occupied' };
+        return { online: true, baseUrl, status };
+    } catch {
+        return { online: false, reason: 'offline' };
+    }
 }
 
 // ==================================================================
@@ -134,9 +126,9 @@ export async function startAgentScan(
     const data = await res.json().catch(() => ({})) as {
         ok?: boolean; error?: string; taskId?: string; total?: number;
     };
-    if (res.status === 409) throw new Error('本地 Agent 正在执行其它任务，请等待完成或先停止');
+    if (res.status === 409) throw new Error('Agent 正在执行其它任务，请等待完成或先停止');
     if (!res.ok || !data.ok) throw new Error(data.error || `下发任务失败（HTTP ${res.status}）`);
-    if (!data.taskId) throw new Error('本地 Agent 未返回任务 ID');
+    if (!data.taskId) throw new Error('Agent 未返回任务 ID');
     return { taskId: data.taskId, total: data.total ?? payload.targets.length };
 }
 
@@ -155,4 +147,53 @@ export async function stopAgentScan(baseUrl: string): Promise<void> {
     } catch {
         // 停止失败不影响前端收尾
     }
+}
+
+export async function requestAgentStop(baseUrl: string): Promise<void> {
+    const res = await agentFetch(baseUrl, '/stop', { method: 'POST' }, 3000);
+    if (!res.ok) throw new Error(`停止任务失败（HTTP ${res.status}）`);
+    const data = await res.json() as { ok?: boolean };
+    if (!data.ok) throw new Error('Agent 未确认停止任务');
+}
+
+/** Download a sample through the local Agent; cancellation aborts the remote stream. */
+export async function measureAgentDownloadSpeed(
+    baseUrl: string | null, ip: string, port: number, durationMs: number, signal?: AbortSignal,
+): Promise<number> {
+    if (!baseUrl) throw new Error('Agent 未连接');
+    if (signal?.aborted) throw new DOMException('测速已停止', 'AbortError');
+    const target = isDomainName(ip) ? await resolveDomainToIp(ip, signal) : ip.replace(/^\[|\]$/g, '');
+    if (signal?.aborted) throw new DOMException('测速已停止', 'AbortError');
+    if (!target) throw new Error('域名解析失败');
+    const response = await fetch(`${baseUrl}/download`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ip: target, port, durationMs }), signal,
+    });
+    const result = await response.json().catch(() => ({})) as { ok?: boolean; error?: string; downloadSpeedMBps?: number };
+    if (response.status === 404) throw new Error('Agent 版本过旧，请更新并重启');
+    if (!response.ok || !result.ok) throw new Error(result.error || `测速失败（HTTP ${response.status}）`);
+    if (typeof result.downloadSpeedMBps !== 'number' || !Number.isFinite(result.downloadSpeedMBps)) throw new Error('Agent 返回的下载速度无效');
+    return result.downloadSpeedMBps;
+}
+
+/** Retest one target without occupying the batch scan task. */
+export async function measureAgentLatency(
+    baseUrl: string | null, ip: string, port: number, signal?: AbortSignal,
+): Promise<{ latency: number; colo: string; error?: string }> {
+    if (!baseUrl) throw new Error('Agent 未连接');
+    if (signal?.aborted) throw new DOMException('测速已停止', 'AbortError');
+    const target = isDomainName(ip) ? await resolveDomainToIp(ip, signal) : ip.replace(/^\[|\]$/g, '');
+    if (signal?.aborted) throw new DOMException('测速已停止', 'AbortError');
+    if (!target) throw new Error('域名解析失败');
+    const response = await fetch(`${baseUrl}/latency`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ip: target, port }), signal,
+    });
+    const result = await response.json().catch(() => ({})) as { ok?: boolean; error?: string; latency?: number; colo?: string };
+    if (response.status === 404) throw new Error('Agent 版本过旧，请更新并重启');
+    if (!response.ok) throw new Error(result.error || `测速失败（HTTP ${response.status}）`);
+    if (!result.ok || typeof result.latency !== 'number' || !Number.isFinite(result.latency) || result.latency <= 0) {
+        return { latency: -1, colo: '-', error: result.error || '测速失败' };
+    }
+    return { latency: result.latency, colo: result.colo || '-' };
 }

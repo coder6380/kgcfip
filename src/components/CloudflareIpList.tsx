@@ -250,7 +250,7 @@ export function CloudflareIpList({ onDataLoaded }: CloudflareIpListProps) {
     const visibleProviders = filteredProviders.slice((visibleProviderPage - 1) * providerPageSize, visibleProviderPage * providerPageSize);
 
     return (
-        <section className="mb-6 rounded-lg border border-gray-200 bg-white p-5 shadow-sm dark:border-gray-700 dark:bg-gray-800 sm:p-6">
+        <section className="dashboard-card mb-5 rounded-2xl bg-white p-5 dark:bg-gray-800 sm:p-6">
             <header className="flex flex-wrap items-center justify-between gap-4">
                 <div className="flex min-w-0 items-center gap-3">
                     <span className="flex h-9 w-9 flex-none items-center justify-center rounded-md bg-sky-50 text-sky-700 dark:bg-sky-900/40 dark:text-sky-300"><Cloud className="h-5 w-5" /></span>

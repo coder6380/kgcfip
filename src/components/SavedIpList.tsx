@@ -1,6 +1,7 @@
+import { measureSelectedDownload, measureSelectedLatency } from '../utils/measurement';
 import { useState, useEffect, useRef } from 'react';
 import { getScenes, getSceneResults, saveResults } from '../api';
-import { getLatencyColor, measureIpDownloadSpeed, measureIpLatency, ScanResult } from '../utils/scanner';
+import { getLatencyColor, ScanResult } from '../utils/scanner';
 import { getColoName } from '../utils/colo';
 import { useToast } from './Toast';
 import { useConfirm } from './ConfirmDialog'; // Import Trash2 and RotateCw
@@ -39,7 +40,7 @@ type SavedLatencyMeasurement = {
 const getSavedResultKey = (item: Pick<FlatIpItem, 'ip' | 'port' | 'sceneName'>) =>
     `${item.ip}:${item.port}#${item.sceneName}`;
 
-export function SavedIpList() {
+export function SavedIpList({ measurementMode, agentBaseUrl }: { measurementMode: 'browser' | 'local'; agentBaseUrl: string | null }) {
     const [items, setItems] = useState<FlatIpItem[]>([]);
     const [loading, setLoading] = useState(false);
     const [selectedScenes, setSelectedScenes] = useState<Set<string>>(new Set());
@@ -156,6 +157,10 @@ export function SavedIpList() {
     const isAnyTesting = isDownloadTesting || isLatencyTesting;
 
     const handleDownloadSpeedTest = async () => {
+        if (measurementMode === 'local' && !agentBaseUrl) {
+            showToast('Agent 未连接，请先检测服务', 'warning');
+            return;
+        }
         if (isAnyTesting) return;
         const targets = [...testTargets];
         if (targets.length === 0) {
@@ -184,11 +189,8 @@ export function SavedIpList() {
                 setDownloadMeasurements(previous => ({ ...previous, [key]: { status: 'testing' } }));
 
                 try {
-                    const speed = await measureIpDownloadSpeed(
-                        item.ip,
-                        item.port,
-                        Number(downloadDuration),
-                        controller.signal,
+                    const speed = await measureSelectedDownload(
+                        measurementMode, agentBaseUrl, item.ip, item.port, Number(downloadDuration), controller.signal,
                     );
                     const measurement: SavedMeasurement = { status: 'done', speed };
                     completedMeasurements.set(key, measurement);
@@ -283,6 +285,10 @@ export function SavedIpList() {
     };
 
     const handleLatencyTest = async () => {
+        if (measurementMode === 'local' && !agentBaseUrl) {
+            showToast('Agent 未连接，请先检测服务', 'warning');
+            return;
+        }
         if (isAnyTesting) return;
         const targets = [...testTargets];
         if (targets.length === 0) {
@@ -317,10 +323,8 @@ export function SavedIpList() {
 
                     let result: SavedLatencyMeasurement;
                     try {
-                        const measurement = await measureIpLatency(
-                            item.ip,
-                            item.port,
-                            controller.signal,
+                        const measurement = await measureSelectedLatency(
+                            measurementMode, agentBaseUrl, item.ip, item.port, controller.signal,
                         );
                         if (controller.signal.aborted) return;
                         result = { status: 'done', ...measurement };
@@ -491,7 +495,7 @@ export function SavedIpList() {
         ].join('\n');
 
         // Add BOM for Excel compatibility
-        const blob = new Blob(['\uFEFF' + csvContent], { type: 'text/csv;charset=utf-8;' });
+        const blob = new Blob(['﻿' + csvContent], { type: 'text/csv;charset=utf-8;' });
         const link = document.createElement('a');
         const url = URL.createObjectURL(blob);
         link.setAttribute('href', url);
@@ -568,13 +572,12 @@ export function SavedIpList() {
     const isAllSelected = filteredItems.length > 0 && filteredItems.every(item => selectedItems.has(`${item.ip}:${item.port}#${item.sceneName}`));
 
     return (
-        <div className="bg-white dark:bg-gray-800 shadow-md rounded-lg p-6 mb-8">
+        <div className="dashboard-card bg-white dark:bg-gray-800 rounded-2xl p-5 sm:p-6 mb-5">
             <div className="flex flex-col gap-4 mb-4">
                 <div className="flex items-center justify-between flex-wrap gap-4">
                     <div className="flex items-center gap-3">
-                        <ListChecks className="w-7 h-7 text-green-500" />
-                        <h2 className="text-2xl font-semibold text-gray-700 dark:text-gray-200">已保存列表</h2>
-                        <span className="px-2.5 py-0.5 bg-green-100 text-green-800 text-sm font-semibold rounded-full dark:bg-green-900 dark:text-green-300">{items.length} 个IP/域名</span>
+                        <span className="dashboard-icon"><ListChecks className="w-5 h-5" /></span>
+                        <div><h2 className="text-lg font-semibold text-slate-800 dark:text-gray-100">已保存列表</h2><p className="text-xs text-slate-400 mt-1">共 {items.length} 个 IP / 域名</p></div>
                     </div>
                     <div className="flex items-center gap-4">
                         <button
@@ -815,7 +818,7 @@ export function SavedIpList() {
             </div>
 
             <div className="overflow-auto" style={{ maxHeight: '600px' }}>
-                <table className="min-w-full divide-y divide-gray-200 dark:divide-gray-700">
+                <table className="min-w-full whitespace-nowrap divide-y divide-gray-200 dark:divide-gray-700">
                     <thead className="bg-gray-50 dark:bg-gray-700 sticky top-0 z-10">
                         <tr>
                             <th className="px-4 py-3 text-left">
