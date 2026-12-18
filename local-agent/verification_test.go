@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha1"
 	"crypto/x509"
+	"encoding/base64"
 	"fmt"
 	"net"
 	"net/http"
@@ -16,9 +18,22 @@ const testTraceResponse = "fl=test\nh=speed.cloudflare.com\nip=192.0.2.1\ncolo=H
 func trustedTestConfig(server *httptest.Server) Config {
 	cfg := defaults()
 	cfg.SNI = "127.0.0.1"
+	cfg.wsHost = "127.0.0.1"
 	cfg.rootCAs = x509.NewCertPool()
 	cfg.rootCAs.AddCert(server.Certificate())
 	return cfg
+}
+
+func handleTestWebSocket(w http.ResponseWriter, r *http.Request) bool {
+	if r.Header.Get("Upgrade") != "websocket" {
+		return false
+	}
+	hash := sha1.Sum([]byte(r.Header.Get("Sec-WebSocket-Key") + websocketGUID))
+	w.Header().Set("Connection", "Upgrade")
+	w.Header().Set("Upgrade", "websocket")
+	w.Header().Set("Sec-WebSocket-Accept", base64.StdEncoding.EncodeToString(hash[:]))
+	w.WriteHeader(http.StatusSwitchingProtocols)
+	return true
 }
 
 func testEndpoint(t *testing.T, server *httptest.Server) (string, int) {

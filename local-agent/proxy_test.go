@@ -65,6 +65,9 @@ func TestHTTPConnectRoutesAllMeasurementStages(t *testing.T) {
 	var connects atomic.Int32
 	var unauthorized atomic.Int32
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if handleTestWebSocket(w, r) {
+			return
+		}
 		if r.URL.Path == "/generate_204" {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -130,7 +133,7 @@ func TestHTTPConnectRoutesAllMeasurementStages(t *testing.T) {
 	if _, err := measureDownload(context.Background(), measurementRequest{IP: ip, Port: port, DurationMs: 100}, cfg); err != nil {
 		t.Fatal(err)
 	}
-	if connects.Load() < 4 || unauthorized.Load() != 0 {
+	if connects.Load() < 7 || unauthorized.Load() != 0 {
 		t.Fatalf("connects=%d unauthorized=%d", connects.Load(), unauthorized.Load())
 	}
 }

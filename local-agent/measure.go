@@ -127,6 +127,12 @@ func measureContext(ctx context.Context, target Target, config Config) Result {
 		return fail(fmt.Errorf("无效的 Cloudflare trace 响应：缺少或错误的域名、IP 或机房信息"))
 	}
 	result.Colo, result.Loc = colo, fields["loc"]
+	if result.Latency > int64(config.LatencyLimit) {
+		return result
+	}
+	if err := checkWebSocket(ctx, target, config); err != nil {
+		return fail(fmt.Errorf("WebSocket 检查失败: %w", err))
+	}
 	result.OK = result.Latency > 0 && result.Latency <= int64(config.LatencyLimit)
 	return result
 }

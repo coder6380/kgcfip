@@ -17,6 +17,7 @@ type Config struct {
 	HTTPHost     string
 	TracePath    string
 	rootCAs      *x509.CertPool
+	wsHost       string
 	ProxyAddress string
 	ProxyAPI     string
 	proxyPool    *proxyPool

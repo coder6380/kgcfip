@@ -17,6 +17,9 @@ import (
 
 func TestLatencyEndpointDoesNotReplaceScanState(t *testing.T) {
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if handleTestWebSocket(w, r) {
+			return
+		}
 		fmt.Fprint(w, testTraceResponse)
 	}))
 	defer upstream.Close()
@@ -79,6 +82,9 @@ func TestLatencyCancellationClosesInFlightRequest(t *testing.T) {
 
 func TestLatencyUsesTCPMedianAndStillValidatesHTTP(t *testing.T) {
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if handleTestWebSocket(w, r) {
+			return
+		}
 		time.Sleep(300 * time.Millisecond)
 		fmt.Fprint(w, testTraceResponse)
 	}))
@@ -123,6 +129,9 @@ func TestLatencyRejectsFailedHTTPS(t *testing.T) {
 
 func TestScanAndProgress(t *testing.T) {
 	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if handleTestWebSocket(w, r) {
+			return
+		}
 		if r.URL.Path != "/cdn-cgi/trace" {
 			t.Errorf("unexpected path %s", r.URL.Path)
 		}
