@@ -96,7 +96,7 @@ export function ThirdPartySource({ compact = false, hidden = false }: ThirdParty
                     {isSaving ? '保存中...' : '保存'}
                 </button>
             </div>
-            <div className="line-editor flex overflow-hidden rounded-md border font-mono text-sm dark:border-gray-600" style={{ height: compact ? 6 * LINE_HEIGHT + 8 : 10 * LINE_HEIGHT + 8 }}>
+            <div className="line-editor flex resize-y overflow-hidden rounded-md border font-mono text-sm dark:border-gray-600" style={{ height: compact ? 12 * LINE_HEIGHT + 8 : 16 * LINE_HEIGHT + 8, minHeight: 6 * LINE_HEIGHT + 8 }}>
                 <div
                     className="gutter flex-none select-none text-right text-gray-400 dark:text-gray-500 bg-gray-50 dark:bg-gray-900/40 border-r dark:border-gray-600 pb-2 px-2 overflow-hidden"
                     aria-hidden
@@ -109,7 +109,7 @@ export function ThirdPartySource({ compact = false, hidden = false }: ThirdParty
                         ))}
                     </div>
                 </div>
-                <div className="editor-area relative flex-1 overflow-hidden">
+                <div className="editor-area relative min-w-0 flex-1 overflow-hidden">
                     <div
                         className="line-shades absolute pointer-events-none"
                         aria-hidden
@@ -132,6 +132,7 @@ export function ThirdPartySource({ compact = false, hidden = false }: ThirdParty
                         onChange={(e) => setUrls(e.target.value)}
                         onKeyDown={handleKeyDown}
                         onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+                        wrap="off"
                         placeholder="请输入接口地址，例如：&#10;https://api.example.com/ips&#10;https://other.source/list"
                         className="relative w-full h-full pb-2 pl-3 pr-3 border-0 bg-transparent dark:text-white focus:ring-2 focus:ring-indigo-500 outline-none resize-none overflow-auto transition-colors"
                         style={{ lineHeight: `${LINE_HEIGHT}px` }}
@@ -140,7 +141,7 @@ export function ThirdPartySource({ compact = false, hidden = false }: ThirdParty
                 </div>
             </div>
             <p className="mt-2 text-xs text-gray-500 dark:text-gray-400">
-                选中多行按 Ctrl + / 批量注释或恢复；以 # 开头的行会跳过读取。
+                拖动输入框右下角调整高度，长地址可横向滚动。选中多行按 Ctrl + / 批量注释或恢复；以 # 开头的行会跳过读取。
             </p>
         </div>
     );
