@@ -45,3 +45,4 @@ coverage/
 
 README.md
 *.exe
+local-agent/build/
