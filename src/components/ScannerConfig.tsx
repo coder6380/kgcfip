@@ -1,5 +1,6 @@
 import { inspectExistingAgentTask, scanWithAgent, stopExistingAgentTask } from '../utils/agentScan';
 import { useState, useRef, useEffect, useCallback } from 'react';
+import { createPortal } from 'react-dom';
 import { CloudflareIps, getThirdPartySourceList, getThirdPartySourceIps } from '../api';
 import { ThirdPartySource } from './ThirdPartySource';
 import { getCustomIpProviders } from '../utils/customIpProviders';
@@ -76,6 +77,7 @@ interface IpScannerConfigAndControlProps {
     cfIps: CloudflareIps | null;
     activeTab: 'browser' | 'local';
     setActiveTab: (mode: 'browser' | 'local') => void;
+    measurementControlsHost: HTMLElement | null;
     onAgentBaseUrlChange: (url: string | null) => void;
     onScanComplete: (results: ScanResult[]) => void;
     onScanProgress: (results: ScanResult[]) => void;
@@ -116,7 +118,7 @@ const REGION_GROUPS = (() => {
 /** 页面初次加载时默认勾选的扫描国家/地区代码。 */
 const DEFAULT_SCAN_COUNTRY_CODES = new Set(['cn', 'jp', 'sg', 'kr', 'de', 'nl', 'us']);
 
-export function ScannerConfig({ cfIps, onScanComplete, onScanProgress, activeTab, setActiveTab, onAgentBaseUrlChange, onScanStateChange }: IpScannerConfigAndControlProps) {
+export function ScannerConfig({ cfIps, onScanComplete, onScanProgress, activeTab, setActiveTab, measurementControlsHost, onAgentBaseUrlChange, onScanStateChange }: IpScannerConfigAndControlProps) {
     const [count, setCount] = useState<string>('50');
     const [threads, setThreads] = useState<string>('16');
     const [latencyLimit, setLatencyLimit] = useState<string>('300');
@@ -1135,7 +1137,12 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress, activeTab
                     )}
                 </div>
                 </div>
-                <div className="flex w-full max-w-full items-center rounded-lg bg-slate-100 p-1 dark:bg-gray-700" role="group" aria-label="测速方式">
+            </div>
+            {measurementControlsHost && createPortal(
+                <div className="rounded-lg border border-slate-200 bg-white p-3 dark:border-gray-700 dark:bg-gray-800">
+                <div className="flex flex-wrap items-center gap-3">
+                <span className="text-sm font-medium text-gray-700 dark:text-gray-200">全局测速方式</span>
+                <div className="flex w-full max-w-sm items-center rounded-lg bg-slate-100 p-1 dark:bg-gray-700" role="group" aria-label="全局测速方式">
                     <button
                         type="button"
                         onClick={() => setActiveTab('browser')}
@@ -1159,44 +1166,15 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress, activeTab
                         Agent 测速
                     </button>
                 </div>
-            </div>
+                {activeTab === 'local' && <span className={`text-xs ${agentProbe?.online ? 'text-green-700 dark:text-green-400' : 'text-gray-500 dark:text-gray-400'}`}>{agentProbe?.online ? `已连接 ${agentProbe.baseUrl}` : 'Agent 未连接'}</span>}
+                </div>
 
             {/* ============ 测速方式：浏览器测速 / 本地测速 ============ */}
-            <div className="mb-4">
-                {activeTab === 'browser' ? (
-                    /* ---------- 浏览器测速面板 ---------- */
-                    <div className="space-y-3">
-                        {browserChecking && (
-                            <p className="text-sm text-gray-500 dark:text-gray-400">正在检测浏览器测速是否可用…</p>
-                        )}
-                        {!browserChecking && browserHealthy === true && (
-                            <div className="flex items-start gap-2.5 rounded-lg border border-green-200 dark:border-green-700/50 bg-green-50 dark:bg-green-900/20 px-4 py-3">
-                                <CheckCircle2 className="w-4 h-4 text-green-500 flex-none mt-0.5" />
-                                <div className="text-sm text-green-800 dark:text-green-300">
-                                    <p>浏览器测速已就绪</p>
-                                </div>
-                            </div>
-                        )}
-                        {!browserChecking && browserHealthy === false && (
-                            <div className="flex items-start gap-2.5 rounded-lg border border-orange-200 dark:border-orange-700/50 bg-orange-50 dark:bg-orange-900/20 px-4 py-3">
-                                <AlertTriangle className="w-4 h-4 text-orange-500 flex-none mt-0.5" />
-                                <div className="text-sm text-orange-800 dark:text-orange-300">
-                                    <p>当前环境的浏览器测速不可用（测速地址无法解析或连接失败）。</p>
-                                    <p className="mt-1">
-                                        建议使用「Agent 测速」：连接本地或远程 Agent 后执行测试。
-                                        <button
-                                            onClick={() => setActiveTab('local')}
-                                            className="ml-1 inline-flex items-center gap-1 text-orange-700 dark:text-orange-200 font-medium underline underline-offset-2 hover:opacity-80"
-                                        >
-                                            切换到 Agent 测速 →
-                                        </button>
-                                    </p>
-                                </div>
-                            </div>
-                        )}
-                    </div>
-                ) : (
-                    /* ---------- 本地 Agent 测速面板 ---------- */
+                {activeTab === 'local' && (
+                    <details className="mt-3">
+                    <summary className="cursor-pointer text-sm font-medium text-teal-700 dark:text-teal-400">Agent 连接设置</summary>
+                    <div className="mt-2">
+                    {/** Agent settings and task status are shared by every page. */}
                     <div className={'rounded-lg border overflow-hidden ' + (agentProbe?.online ? 'border-green-500 dark:border-green-500' : 'border-red-500 dark:border-red-500')}>
                         <div className="flex items-center justify-between gap-3 px-4 py-3 bg-gray-50 dark:bg-gray-900/40">
                             <div className="flex items-center gap-2 min-w-0 flex-wrap">
@@ -1286,8 +1264,45 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress, activeTab
                             )}
                         </div>
                     </div>
+                    </div>
+                    </details>
                 )}
-            </div>
+                </div>, measurementControlsHost
+            )}
+            {activeTab === 'browser' && (
+                <div className="mb-4">
+                    <div className="space-y-3">
+                        {browserChecking && (
+                            <p className="text-sm text-gray-500 dark:text-gray-400">正在检测浏览器测速是否可用…</p>
+                        )}
+                        {!browserChecking && browserHealthy === true && (
+                            <div className="flex items-start gap-2.5 rounded-lg border border-green-200 dark:border-green-700/50 bg-green-50 dark:bg-green-900/20 px-4 py-3">
+                                <CheckCircle2 className="w-4 h-4 text-green-500 flex-none mt-0.5" />
+                                <div className="text-sm text-green-800 dark:text-green-300">
+                                    <p>浏览器测速已就绪</p>
+                                </div>
+                            </div>
+                        )}
+                        {!browserChecking && browserHealthy === false && (
+                            <div className="flex items-start gap-2.5 rounded-lg border border-orange-200 dark:border-orange-700/50 bg-orange-50 dark:bg-orange-900/20 px-4 py-3">
+                                <AlertTriangle className="w-4 h-4 text-orange-500 flex-none mt-0.5" />
+                                <div className="text-sm text-orange-800 dark:text-orange-300">
+                                    <p>当前环境的浏览器测速不可用（测速地址无法解析或连接失败）。</p>
+                                    <p className="mt-1">
+                                        建议使用「Agent 测速」：连接本地或远程 Agent 后执行测试。
+                                        <button
+                                            onClick={() => setActiveTab('local')}
+                                            className="ml-1 inline-flex items-center gap-1 text-orange-700 dark:text-orange-200 font-medium underline underline-offset-2 hover:opacity-80"
+                                        >
+                                            切换到 Agent 测速 →
+                                        </button>
+                                    </p>
+                                </div>
+                            </div>
+                        )}
+                    </div>
+                </div>
+            )}
 
             <div className="mb-2 flex justify-center" >
                 <button onClick={() => void handleScan()} disabled={isScanning || isPreparing || (activeTab === 'local' && (!agentProbe?.online || agentProbe.status.running || !!existingTask?.running || !!recoveryRef.current))} className="flex flex-1 justify-center items-center bg-indigo-600 text-white font-semibold py-3 px-4 rounded-lg hover:bg-indigo-700 transition-colors disabled:bg-gray-400 disabled:cursor-not-allowed">

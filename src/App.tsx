@@ -16,6 +16,7 @@ function App() {
     localStorage.getItem('MEASUREMENT_MODE') === 'local' ? 'local' : 'browser'
   );
   const [agentBaseUrl, setAgentBaseUrl] = useState<string | null>(null);
+  const [measurementControlsHost, setMeasurementControlsHost] = useState<HTMLDivElement | null>(null);
   const [scanResults, setScanResults] = useState<ScanResult[]>(() => {
     try { const stored = JSON.parse(sessionStorage.getItem('kgcfip.scanResults') || '[]'); return Array.isArray(stored) ? stored : []; }
     catch { return []; }
@@ -171,12 +172,15 @@ function App() {
           ))}
         </nav>
 
+        <div ref={setMeasurementControlsHost} className="mb-5" />
+
         <main>
           <div hidden={page !== 'scan'}>
             <div className="grid grid-cols-1 gap-6 lg:grid-cols-[minmax(420px,42fr)_minmax(0,58fr)] items-start">
               <div className="min-w-0">
                 <ScannerConfig
                   cfIps={cfIps} activeTab={measurementMode} setActiveTab={setMeasurementMode}
+                  measurementControlsHost={measurementControlsHost}
                   onAgentBaseUrlChange={setAgentBaseUrl}
                   onScanStateChange={setScanInProgress}
                   onScanComplete={(results) => { setRemovedScanResultKeys(new Set()); setScanResults(results); }}
