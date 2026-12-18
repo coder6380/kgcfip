@@ -200,6 +200,7 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress, activeTab
             const r = await probeLocalAgent(address);
             if (requestId !== probeRequestRef.current) return;
             setAgentProbe(r);
+            if (r.online && !r.status.running) setExistingTask(null);
             if (r.online && !silent) showToast('已连接到 Agent 服务', 'success');
         } catch {
             if (requestId === probeRequestRef.current) setAgentProbe({ online: false, reason: 'offline' });
@@ -802,14 +803,14 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress, activeTab
             agentModeRef.current = false;
             scannerRef.current?.stop();
             setNow(Date.now());
-            setIsScanning(false);
             onScanComplete(sortedResults);
             if (agentReady) {
                 try { sessionStorage.setItem('kgcfip.scanResults', JSON.stringify(sortedResults)); }
                 catch { throw new Error('无法保存扫描结果，请检查浏览器存储空间'); }
                 sessionStorage.removeItem(RECOVERY_KEY); recoveryRef.current = null; setRecoveryAvailable(false);
-                if (agentProbe?.online) void checkAgent(agentProbe.baseUrl, true);
+                if (agentProbe?.online) await checkAgent(agentProbe.baseUrl, true);
             }
+            setIsScanning(false);
 
             const reachedTarget = resultsFound.length >= targetAvailableCount;
             const outcomeKind: ScanOutcomeKind = reachedTarget
