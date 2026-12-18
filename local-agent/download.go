@@ -35,21 +35,20 @@ type downloadResult struct {
 // Cloudflare hostname for SNI and HTTP routing. The measurement begins when
 // the first response bytes arrive and ends at the time limit. Completed
 // responses are followed by another request while the sample is running.
-func measureDownload(ctx context.Context, p measurementRequest, cfg Config) (result downloadResult, resultErr error) {
-	result = downloadResult{IP: p.IP, Port: p.Port}
+func measureDownload(ctx context.Context, measurement measurementRequest, cfg Config) (result downloadResult, resultErr error) {
+	result = downloadResult{IP: measurement.IP, Port: measurement.Port}
 	if cfg.Debug {
 		startedAt := time.Now()
 		defer func() {
 			debugf(cfg, "下载测试 ip=%q port=%d requested_ms=%d bytes=%d sampled_ms=%.1f speed_MBps=%.2f ok=%t error=%q elapsed=%s",
-				p.IP, p.Port, p.DurationMs, result.Bytes, result.DurationMs, result.DownloadSpeedMBps, result.OK,
+				measurement.IP, measurement.Port, measurement.DurationMs, result.Bytes, result.DurationMs, result.DownloadSpeedMBps, result.OK,
 				fmt.Sprint(resultErr), time.Since(startedAt).Round(time.Millisecond))
 		}()
 	}
-	address := net.JoinHostPort(strings.Trim(p.IP, "[]"), strconv.Itoa(p.Port))
-	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	address := net.JoinHostPort(strings.Trim(measurement.IP, "[]"), strconv.Itoa(measurement.Port))
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return dialer.DialContext(ctx, "tcp", address)
+			return cfg.dial(ctx, address, 10*time.Second)
 		},
 		TLSClientConfig:       tlsConfig(cfg),
 		TLSHandshakeTimeout:   10 * time.Second,
@@ -81,13 +80,13 @@ func measureDownload(ctx context.Context, p measurementRequest, cfg Config) (res
 		if sampleExpired.Load() {
 			break
 		}
-		req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, url, nil)
+		request, err := http.NewRequestWithContext(requestCtx, http.MethodGet, url, nil)
 		if err != nil {
 			return result, err
 		}
-		req.Host = cfg.HTTPHost
-		req.Header.Set("Cache-Control", "no-cache")
-		resp, err := client.Do(req)
+		request.Host = cfg.HTTPHost
+		request.Header.Set("Cache-Control", "no-cache")
+		response, err := client.Do(request)
 		if err != nil {
 			if ctx.Err() != nil {
 				return result, ctx.Err()
@@ -97,33 +96,33 @@ func measureDownload(ctx context.Context, p measurementRequest, cfg Config) (res
 			}
 			return result, err
 		}
-		if resp.StatusCode != http.StatusOK {
-			resp.Body.Close()
-			return result, fmt.Errorf("HTTP %d", resp.StatusCode)
+		if response.StatusCode != http.StatusOK {
+			response.Body.Close()
+			return result, fmt.Errorf("HTTP %d", response.StatusCode)
 		}
-		mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+		mediaType, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
 		if err != nil || mediaType != "application/octet-stream" {
-			resp.Body.Close()
-			return result, fmt.Errorf("无效的下载响应类型: %q", resp.Header.Get("Content-Type"))
+			response.Body.Close()
+			return result, fmt.Errorf("无效的下载响应类型: %q", response.Header.Get("Content-Type"))
 		}
-		limited := io.LimitReader(resp.Body, maxDownloadBytes)
+		limited := io.LimitReader(response.Body, maxDownloadBytes)
 		var responseBytes int64
 		for {
-			n, readErr := limited.Read(buffer)
-			if n > 0 {
+			bytesRead, readErr := limited.Read(buffer)
+			if bytesRead > 0 {
 				if start.IsZero() {
 					start = time.Now()
 					firstByteTimer.Stop()
-					timer = time.AfterFunc(time.Duration(p.DurationMs)*time.Millisecond, func() {
+					timer = time.AfterFunc(time.Duration(measurement.DurationMs)*time.Millisecond, func() {
 						sampleExpired.Store(true)
 						cancel()
 					})
 				}
-				responseBytes += int64(n)
-				result.Bytes += int64(n)
+				responseBytes += int64(bytesRead)
+				result.Bytes += int64(bytesRead)
 			}
 			if readErr != nil {
-				resp.Body.Close()
+				response.Body.Close()
 				if ctx.Err() != nil {
 					return result, ctx.Err()
 				}

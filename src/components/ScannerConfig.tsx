@@ -415,7 +415,7 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress, activeTab
         return true;
     };
 
-    const prepareTargets = async (): Promise<{ targets: string[]; candidateSource?: ScanCandidateSource & { snapshot(): Ipv4PoolSnapshot }; cidrs?: string[]; resolvedMap?: Record<string, string | null> } | null> => {
+    const prepareTargets = async (): Promise<{ targets: string[]; candidateSource?: ScanCandidateSource & { snapshot(): Ipv4PoolSnapshot; segmentRemaining(): number }; cidrs?: string[]; resolvedMap?: Record<string, string | null> } | null> => {
         setSourceRows([]);
         setUniqueIpCount(0);
         setGrossIpCount(0);
@@ -552,7 +552,7 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress, activeTab
                 : '未找到Cloudflare IP段数据，请先点击上方的"同步IP段"按钮进行同步。', 'error');
             return null;
         }
-        const candidateSource = createRandomIpv4CandidatePool(cidrsToUse);
+        const candidateSource = createRandomIpv4CandidatePool(cidrsToUse, undefined, true);
         return { targets: [], candidateSource, cidrs: cidrsToUse };
     };
 
@@ -625,7 +625,7 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress, activeTab
 
             const prepared = recovery ? {
                 targets: recovery.targets ?? [], cidrs: recovery.cidrs, resolvedMap: recovery.resolvedMap,
-                candidateSource: recovery.cidrs ? createRandomIpv4CandidatePool(recovery.cidrs, recovery.pool) : undefined,
+                candidateSource: recovery.cidrs ? createRandomIpv4CandidatePool(recovery.cidrs, recovery.pool, true) : undefined,
             } : await prepareTargets();
             if (!prepared || cancelPreparingRef.current) {
                 setIsPreparing(false);
@@ -715,6 +715,7 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress, activeTab
             const scanCandidateSource: ScanCandidateSource | undefined = prepared.candidateSource
                 ? {
                     total: prepared.candidateSource.total,
+                    segmentRemaining: () => prepared.candidateSource!.segmentRemaining(),
                     next: () => {
                         const target = prepared.candidateSource?.next();
                         return target === undefined ? undefined : assignPort(target);
@@ -753,6 +754,7 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress, activeTab
                         const raw = scanCandidateSource ? scanCandidateSource.next() : scanTargets?.[targetIndex++];
                         return raw === undefined ? undefined : buildAgentTarget(raw, scanResolvedMap, scanPort);
                     },
+                    segmentRemaining: scanCandidateSource?.segmentRemaining,
                     threads: val.threadsNum,
                     latencyLimit: val.latencyLimitNum,
                     source: effectiveSource,

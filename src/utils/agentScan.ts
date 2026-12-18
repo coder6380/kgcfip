@@ -16,6 +16,7 @@ export interface AgentTarget { host: string; ip: string; port: number }
 interface AgentScanOptions {
     baseUrl: string;
     nextTarget: () => AgentTarget | undefined;
+    segmentRemaining?: () => number;
     threads: number;
     latencyLimit: number;
     source: string;
@@ -40,7 +41,8 @@ export async function scanWithAgent(options: AgentScanOptions): Promise<void> {
     let resumeBatch = options.resumeBatch;
     while (!shouldStop()) {
         const targets: AgentTarget[] = [];
-        while (!resumeBatch && targets.length < batchSize && !shouldStop()) {
+        const currentBatchSize = options.segmentRemaining ? Math.min(batchSize, options.segmentRemaining()) : batchSize;
+        while (!resumeBatch && targets.length < currentBatchSize && !shouldStop()) {
             const target = nextTarget();
             if (!target) break;
             targets.push(target);

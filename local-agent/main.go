@@ -24,6 +24,14 @@ func main() {
 	if c.ListenPort < 1 || c.ListenPort > 65535 {
 		log.Fatal("监听端口无效")
 	}
+	if c.ProxyAddress != "" || c.ProxyAPI != "" {
+		pool, err := newProxyPool(c.ProxyAddress, c.ProxyAPI)
+		if err != nil {
+			log.Fatal(err)
+		}
+		c.proxyPool = pool
+		log.Print("代理池已启用：扫描、延迟和下载均通过代理")
+	}
 	address := net.JoinHostPort(c.ListenHost, strconv.Itoa(c.ListenPort))
 	ln, err := net.Listen("tcp", address)
 	if err != nil {

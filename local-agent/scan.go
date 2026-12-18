@@ -1,10 +1,14 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"log"
+	"net/netip"
+	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -79,11 +83,12 @@ func (s *Server) start(p Payload) (scanResponse, int) {
 	st.StartedAt = time.Now().UnixMilli()
 	st.FinishedAt = 0
 	id := st.TaskID
-	go s.run(targets, c, id)
+	go s.run(targets, c)
 	return scanResponse{OK: true, Started: true, TaskID: id, Total: len(targets)}, 200
 }
-func (s *Server) run(targets []Target, c Config, taskID string) {
-	debugf(c, "开始扫描 task=%s 目标数=%d 并发=%d 超时=%dms 延迟上限=%dms", taskID, len(targets), c.Threads, c.TimeoutMs, c.LatencyLimit)
+func (s *Server) run(targets []Target, c Config) {
+	segments := scanSegments(targets)
+	debugf(c, "开始扫描 网段=%s 目标数=%d 并发=%d 超时=%dms 延迟上限=%dms", segments, len(targets), c.Threads, c.TimeoutMs, c.LatencyLimit)
 	var wg sync.WaitGroup
 	var next int
 	count := c.Threads
@@ -103,7 +108,13 @@ func (s *Server) run(targets []Target, c Config, taskID string) {
 				t := targets[next]
 				next++
 				s.state.Unlock()
-				r := measure(t, c)
+				selected, err := c.withProxy(context.Background())
+				var r Result
+				if err != nil {
+					r = Result{IP: t.IP, Host: t.Host, Port: t.Port, Latency: -1, Error: err.Error()}
+				} else {
+					r = measure(t, selected)
+				}
 				s.state.Lock()
 				s.state.Results = append(s.state.Results, r)
 				s.state.Done++
@@ -115,6 +126,41 @@ func (s *Server) run(targets []Target, c Config, taskID string) {
 	s.state.Lock()
 	s.state.Running = false
 	s.state.FinishedAt = time.Now().UnixMilli()
-	log.Printf("任务 %s 完成：%d/%d", s.state.TaskID, s.state.Done, s.state.Total)
+	log.Printf("扫描网段 %s 完成：%d/%d", segments, s.state.Done, s.state.Total)
 	s.state.Unlock()
+}
+
+// scanSegments summarizes only the addresses supplied in this batch. The web
+// client does not send the original CIDR, so these are grouping prefixes.
+func scanSegments(targets []Target) string {
+	counts := make(map[string]int)
+	for _, target := range targets {
+		address, err := netip.ParseAddr(strings.Trim(target.IP, "[]"))
+		if err != nil {
+			counts["其他目标"]++
+			continue
+		}
+		address = address.Unmap()
+		bits := 64
+		if address.Is4() {
+			bits = 24
+		}
+		prefix := netip.PrefixFrom(address, bits).Masked().String()
+		counts[prefix]++
+	}
+	segments := make([]string, 0, len(counts))
+	for segment := range counts {
+		segments = append(segments, segment)
+	}
+	sort.Strings(segments)
+	const maxSegments = 8
+	var summary []string
+	for index, segment := range segments {
+		if index == maxSegments {
+			summary = append(summary, "等 "+strconv.Itoa(len(segments))+" 个网段")
+			break
+		}
+		summary = append(summary, segment+" ("+strconv.Itoa(counts[segment])+" 个)")
+	}
+	return strings.Join(summary, ", ")
 }

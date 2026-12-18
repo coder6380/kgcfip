@@ -17,13 +17,23 @@ type Config struct {
 	HTTPHost     string
 	TracePath    string
 	rootCAs      *x509.CertPool
+	ProxyAddress string
+	ProxyAPI     string
+	proxyPool    *proxyPool
+	proxy        *proxyEndpoint
 }
 
 func defaults() Config {
 	return Config{
-		ListenPort: 23456, ListenHost: "127.0.0.1", Port: 443,
-		Threads: 32, TimeoutMs: 2500, LatencyLimit: 1000,
-		SNI: "speed.cloudflare.com", HTTPHost: "speed.cloudflare.com", TracePath: "/cdn-cgi/trace",
+		ListenPort:   23456,
+		ListenHost:   "0.0.0.0",
+		Port:         443,
+		Threads:      32,
+		TimeoutMs:    2500,
+		LatencyLimit: 1000,
+		SNI:          "speed.cloudflare.com",
+		HTTPHost:     "speed.cloudflare.com",
+		TracePath:    "/cdn-cgi/trace",
 	}
 }
 
@@ -48,6 +58,8 @@ func parseConfig(args []string) (Config, error) {
 	flags.StringVar(&cfg.HTTPHost, "httpHost", cfg.HTTPHost, "HTTP Host")
 	flags.StringVar(&cfg.HTTPHost, "http-host", cfg.HTTPHost, "HTTP Host")
 	flags.StringVar(&cfg.TracePath, "tracePath", cfg.TracePath, "测试路径")
+	flags.StringVar(&cfg.ProxyAddress, "proxy", "", "代理地址，多个地址用逗号分隔")
+	flags.StringVar(&cfg.ProxyAPI, "proxy-api", "", "代理池 API 地址")
 	if err := flags.Parse(args); err != nil {
 		return Config{}, err
 	}

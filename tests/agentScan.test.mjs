@@ -17,6 +17,45 @@ test('random candidate pool resumes at the exact next address after refresh', ()
     assert.equal(new Set([...consumed, ...resumed]).size, 70);
 });
 
+test('grouped candidate pool respects /24 boundaries and resumes without gaps', () => {
+    const cidrs = ['192.0.2.128/25', '192.0.3.0/24', '198.51.100.0/30'];
+    const pool = createRandomIpv4CandidatePool(cidrs, undefined, true);
+    assert.equal(pool.segmentRemaining(), 128);
+    const first = Array.from({ length: 128 }, () => pool.next());
+    assert.ok(first.every(ip => ip.startsWith('192.0.2.')));
+    assert.equal(pool.segmentRemaining(), 256);
+    const restored = createRandomIpv4CandidatePool(cidrs, pool.snapshot(), true);
+    const remaining = Array.from({ length: 260 }, () => restored.next());
+    assert.ok(remaining.slice(0, 256).every(ip => ip.startsWith('192.0.3.')));
+    assert.ok(remaining.slice(256).every(ip => ip.startsWith('198.51.100.')));
+    assert.equal(restored.next(), undefined);
+    assert.equal(new Set([...first, ...remaining]).size, 388);
+});
+
+test('Agent sends each partial /24 as a separate batch', async t => {
+    const batches = [];
+    let task;
+    t.mock.method(globalThis, 'fetch', async (url, init = {}) => {
+        if (new URL(url).pathname === '/scan') {
+            const targets = JSON.parse(init.body).targets;
+            batches.push(targets);
+            task = { taskId: String(batches.length), results: targets.map(target => makeResult(target, true)) };
+            return Response.json({ ok: true, taskId: task.taskId, total: targets.length });
+        }
+        return Response.json({ ok: true, ...task, running: false, done: task.results.length, total: task.results.length });
+    });
+    const pool = createRandomIpv4CandidatePool(['192.0.2.128/25', '192.0.3.0/30'], undefined, true);
+    await scanWithAgent({
+        baseUrl: 'http://127.0.0.1:23456',
+        nextTarget: () => { const ip = pool.next(); return ip && { ip, host: ip, port: 443 }; },
+        segmentRemaining: () => pool.segmentRemaining(), threads: 8, latencyLimit: 500, source: 'cf',
+        shouldStop: () => false, onProgress: () => {},
+    });
+    assert.deepEqual(batches.map(batch => batch.length), [128, 4]);
+    assert.ok(batches[0].every(target => target.ip.startsWith('192.0.2.')));
+    assert.ok(batches[1].every(target => target.ip.startsWith('192.0.3.')));
+});
+
 test('resuming an existing batch consumes only unseen results before continuing', async t => {
     let scanRequests = 0;
     const seen = [];

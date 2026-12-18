@@ -34,12 +34,13 @@ type taskSummary struct {
 }
 
 type statusResponse struct {
-	OK      bool         `json:"ok"`
-	Service string       `json:"service"`
-	Version string       `json:"version"`
-	AgentID string       `json:"agentId"`
-	Running bool         `json:"running"`
-	Task    *taskSummary `json:"task"`
+	OK               bool         `json:"ok"`
+	Service          string       `json:"service"`
+	Version          string       `json:"version"`
+	AgentID          string       `json:"agentId"`
+	ProxyPoolEnabled bool         `json:"proxyPoolEnabled"`
+	Running          bool         `json:"running"`
+	Task             *taskSummary `json:"task"`
 }
 
 type progressResponse struct {
@@ -167,7 +168,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleStatus(w http.ResponseWriter) {
 	hostname, _ := os.Hostname()
 	s.state.Lock()
-	response := statusResponse{OK: true, Service: "kgcfip-agent", Version: version, AgentID: hostname, Running: s.state.Running}
+	response := statusResponse{OK: true, Service: "kgcfip-agent", Version: version, AgentID: hostname, Running: s.state.Running, ProxyPoolEnabled: s.cfg.proxyPool != nil}
 	if s.state.Running {
 		response.Task = &taskSummary{TaskID: s.state.TaskID, Done: s.state.Done, Total: s.state.Total, StartedAt: s.state.StartedAt}
 	}
@@ -240,7 +241,11 @@ func (s *Server) handleLatency(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	cfg := s.cfg
+	cfg, err := s.cfg.withProxy(r.Context())
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err)
+		return
+	}
 	// Manual retests report the measurement without applying the scan filter.
 	cfg.LatencyLimit = maxRetestLatencyMs
 	result := measureContext(r.Context(), Target{IP: payload.IP, Host: payload.IP, Port: payload.Port}, cfg)
@@ -262,7 +267,12 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, errors.New("durationMs must be between 100 and 15000"))
 		return
 	}
-	result, err := measureDownload(r.Context(), payload, s.cfg)
+	cfg, err := s.cfg.withProxy(r.Context())
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err)
+		return
+	}
+	result, err := measureDownload(r.Context(), payload, cfg)
 	if r.Context().Err() != nil {
 		return
 	}

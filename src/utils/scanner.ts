@@ -418,6 +418,7 @@ export async function probeBrowserAvailable(sampleIps?: string[], attempts = 10)
 export interface ScanCandidateSource {
     readonly total: number;
     next(): string | undefined;
+    segmentRemaining?(): number;
 }
 
 interface Ipv4Range {
@@ -448,9 +449,9 @@ function greatestCommonDivisor(left: number, right: number): number {
 }
 
 /** Creates a randomized, duplicate-free traversal of every address in the CIDRs. */
-export interface Ipv4PoolSnapshot { ordinal: number; step: number; emitted: number; total: number }
+export interface Ipv4PoolSnapshot { ordinal: number; step: number; emitted: number; total: number; grouped?: boolean }
 
-export function createRandomIpv4CandidatePool(cidrs: string[], snapshot?: Ipv4PoolSnapshot): ScanCandidateSource & { snapshot(): Ipv4PoolSnapshot } {
+export function createRandomIpv4CandidatePool(cidrs: string[], snapshot?: Ipv4PoolSnapshot, groupBySubnet = false): ScanCandidateSource & { snapshot(): Ipv4PoolSnapshot; segmentRemaining(): number } {
     const blocks = cidrs.flatMap(cidr => {
         const normalized = normalizeIpv4Cidr(cidr);
         if (!normalized) return [];
@@ -486,6 +487,11 @@ export function createRandomIpv4CandidatePool(cidrs: string[], snapshot?: Ipv4Po
     }
 
     let emitted = 0;
+    const grouped = snapshot ? snapshot.grouped === true : groupBySubnet;
+    if (grouped && !snapshot) {
+        ordinal = 0;
+        step = 1;
+    }
     if (snapshot) {
         if (snapshot.total !== total || !Number.isInteger(snapshot.ordinal) || !Number.isInteger(snapshot.step) || !Number.isInteger(snapshot.emitted) ||
             snapshot.emitted < 0 || snapshot.emitted > total || snapshot.ordinal < 0 || (total > 0 && snapshot.ordinal >= total) ||
@@ -496,20 +502,29 @@ export function createRandomIpv4CandidatePool(cidrs: string[], snapshot?: Ipv4Po
         step = snapshot.step;
         emitted = snapshot.emitted;
     }
+    const currentRange = () => {
+        let low = 0;
+        let high = ranges.length - 1;
+        while (low < high) {
+            const middle = (low + high) >>> 1;
+            if (ordinal < ranges[middle].cumulativeEnd) high = middle;
+            else low = middle + 1;
+        }
+        return ranges[low];
+    };
     return {
         total,
-        snapshot: () => ({ ordinal, step, emitted, total }),
+        snapshot: () => ({ ordinal, step, emitted, total, ...(grouped ? { grouped: true } : {}) }),
+        segmentRemaining() {
+            if (emitted >= total) return 0;
+            if (!grouped) return 1;
+            const range = currentRange();
+            const address = range.start + ordinal - range.cumulativeStart;
+            return Math.min(range.cumulativeEnd - ordinal, 256 - address % 256, total - emitted);
+        },
         next() {
             if (emitted >= total) return undefined;
-            let low = 0;
-            let high = ranges.length - 1;
-            while (low < high) {
-                const middle = (low + high) >>> 1;
-                if (ordinal < ranges[middle].cumulativeEnd) high = middle;
-                else low = middle + 1;
-            }
-
-            const range = ranges[low];
+            const range = currentRange();
             const address = range.start + ordinal - range.cumulativeStart;
             emitted++;
             ordinal = (ordinal + step) % total;
@@ -605,6 +620,7 @@ export class BatchScanner {
         let availableCount = 0;
         const requestTimeout = Math.max(1, Math.min(this.latencyLimit, MAX_SCAN_LATENCY_MS));
 
+        let remainingInSegment = 0;
         const worker = async () => {
             while (true) {
                 if (this.abortController.signal.aborted) break;
@@ -614,6 +630,7 @@ export class BatchScanner {
                     continue;
                 }
 
+                if (!Array.isArray(this.candidates) && this.candidates.segmentRemaining && remainingInSegment-- <= 0) break;
                 const rawTarget = Array.isArray(this.candidates)
                     ? this.candidates[this.candidateIndex++]
                     : this.candidates.next();
@@ -675,8 +692,12 @@ export class BatchScanner {
             }
         };
 
-        const workers = Array(this.threads).fill(null).map(() => worker());
-        await Promise.all(workers);
+        do {
+            remainingInSegment = !Array.isArray(this.candidates) && this.candidates.segmentRemaining
+                ? this.candidates.segmentRemaining() : 0;
+            if (!Array.isArray(this.candidates) && this.candidates.segmentRemaining && remainingInSegment === 0) break;
+            await Promise.all(Array(this.threads).fill(null).map(() => worker()));
+        } while (!this.abortController.signal.aborted && !Array.isArray(this.candidates) && !!this.candidates.segmentRemaining);
 
         // 按延迟对成功的结果进行排序
         const sortedResults = finalResults

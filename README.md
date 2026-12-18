@@ -18,6 +18,12 @@
 
 Go Agent 默认仅监听本机；远程使用时可用 `--listen-host` 和 `--listen-port` 指定可访问的监听地址和端口，并确保网页所在设备能访问该服务。HTTPS 网页连接远程 Agent 时需要 HTTPS 服务（例如 HTTPS 反向代理），代理需要保留 Agent 的接口路径并允许网页跨域访问。Agent 没有身份验证，远程部署应通过受保护的代理或私有网络限制访问。
 
+Agent 显示和筛选的延迟是三次 TCP 连接耗时的中位数；扫描和复测使用相同口径。开启代理池时，延迟包含代理连接耗时。Agent 同时检查 HTTPS trace 获取机房信息。
+
+Agent 可选代理池：启动时通过 `--proxy` 提供代理地址（多个地址用逗号分隔），或通过 `--proxy-api` 提供代理池 API；两个参数可同时使用。地址支持 `http://用户名:密码@127.0.0.1:8080`、`socks5://127.0.0.1:1080` 等格式，不带协议时按 HTTP 代理处理。API 支持每行一个地址、字符串数组，或 `data`、`proxies` 字段为字符串数组的 JSON。HTTP/HTTPS 代理需支持 CONNECT。API 列表每分钟刷新，启用后扫描、延迟和下载测速均走代理；代理不可用时不会回退直连。延迟和速度反映的是代理出口到目标的整条链路，不能代表本机直连效果。代理池 API 获取请求、代理服务器连接和网页的域名解析仍由本机网络发起。
+
+例如 Windows 下运行 `kgcfip-agent.exe --proxy "http://127.0.0.1:8080"`，或运行 `kgcfip-agent.exe --proxy-api "https://example.com/proxies"`。代理池由 Agent 启动参数配置；浏览器测速不使用 Agent 代理池。
+
 ## 部署教程 (Deployment Guide)
 可以克隆到本地后安装相关依赖，本地启动服务测试正常后，执行deploy命名部署。
 推荐使用 GitHub + Cloudflare Pages 的方式进行全自动部署。
