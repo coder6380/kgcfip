@@ -62,8 +62,8 @@ type stopResponse struct {
 	Message string `json:"message,omitempty"`
 }
 
-// decodeJSON accepts exactly one JSON value and enforces a request size limit.
-// An empty scan body is retained for compatibility with the original API.
+// decodeJSON 限制请求体大小，并确保其中只有一个 JSON 值。
+// 允许空扫描请求体，以兼容原有接口。
 func decodeJSON(w http.ResponseWriter, r *http.Request, limit int64, dst any, allowEmpty bool) error {
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
 	if err := decoder.Decode(dst); err != nil {
@@ -125,7 +125,7 @@ func (w *debugResponseWriter) Write(data []byte) (int, error) {
 	return w.ResponseWriter.Write(data)
 }
 
-// Unwrap preserves access to the underlying writer for HTTP response controllers.
+// Unwrap 让 HTTP 响应控制器能够访问底层响应写入器。
 func (w *debugResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -138,8 +138,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if status == 0 && r.Context().Err() == nil {
 				status = http.StatusOK
 			}
-			debugf(s.cfg, "HTTP method=%q path=%q status=%d elapsed=%s canceled=%t",
-				r.Method, r.URL.Path, status, time.Since(startedAt).Round(time.Millisecond), r.Context().Err() != nil)
+			debugf(s.cfg, "接口请求 | 方法：%s | 路径：%s | 状态码：%d | 耗时：%s | 已取消：%s",
+				r.Method, r.URL.Path, status, time.Since(startedAt).Round(time.Millisecond), yesNo(r.Context().Err() != nil))
 		}()
 	}
 	setCORS(w, r)
@@ -216,7 +216,10 @@ func (s *Server) handleStop(w http.ResponseWriter) {
 		s.state.Stop = true
 	}
 	s.state.Unlock()
-	debugf(s.cfg, "停止扫描 task=%q running=%t", taskID, running)
+	debugf(s.cfg, "停止扫描 | 任务编号：%s | 任务运行中：%s", taskID, yesNo(running))
+	if running {
+		infof("已收到停止扫描请求，等待当前目标结束")
+	}
 	response := stopResponse{OK: true, Stopped: running}
 	if !running {
 		response.Message = "当前没有运行中的任务"
@@ -246,7 +249,7 @@ func (s *Server) handleLatency(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, err)
 		return
 	}
-	// Manual retests report the measurement without applying the scan filter.
+	// 手动复测返回测量结果，不套用扫描时的延迟筛选条件。
 	cfg.LatencyLimit = maxRetestLatencyMs
 	result := measureContext(r.Context(), Target{IP: payload.IP, Host: payload.IP, Port: payload.Port}, cfg)
 	if r.Context().Err() == nil {

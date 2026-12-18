@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -54,10 +55,258 @@ func TestProxyPoolSourcesAndRotation(t *testing.T) {
 	if first.proxy.url.Scheme != "http" || second.proxy.url.Scheme != "socks5" {
 		t.Fatal("proxy rotation failed")
 	}
-	pool.refreshed = time.Now().Add(-2 * time.Minute)
 	api.Close()
-	if _, err := cfg.withProxy(context.Background()); err == nil {
-		t.Fatal("failed API refresh must not fall back to direct or stale proxies")
+	if _, err := cfg.withProxy(context.Background()); err != nil {
+		t.Fatal("selecting an existing proxy must not refresh the API:", err)
+	}
+}
+
+func TestExpiredProxyRefreshesOnceAcrossConcurrentScans(t *testing.T) {
+	dead, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadAddress := dead.Addr().String()
+	dead.Close()
+	proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		client, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer client.Close()
+		_, _ = io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n")
+	}))
+	defer proxyServer.Close()
+	var requests atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			fmt.Fprint(w, deadAddress)
+			return
+		}
+		fmt.Fprint(w, proxyServer.Listener.Addr().String())
+	}))
+	defer api.Close()
+	pool, err := newProxyPool("", api.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := defaults()
+	base.proxyPool = pool
+	configs := make([]Config, 16)
+	for i := range configs {
+		configs[i], err = base.withProxy(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	var group sync.WaitGroup
+	for _, config := range configs {
+		group.Add(1)
+		go func(config Config) {
+			defer group.Done()
+			connection, err := config.dial(context.Background(), "192.0.2.1:443", time.Second)
+			if err != nil {
+				t.Errorf("replacement failed: %v", err)
+				return
+			}
+			connection.Close()
+		}(config)
+	}
+	group.Wait()
+	if got := requests.Load(); got != 2 {
+		t.Fatalf("API called %d times, want 2", got)
+	}
+}
+
+func TestTargetFailureDoesNotRefreshProxy(t *testing.T) {
+	healthServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "h=127.0.0.1\nip=192.0.2.1\ncolo=HKG\n") }))
+	defer healthServer.Close()
+	proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != "127.0.0.1:443" {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		upstream, err := net.Dial("tcp", healthServer.Listener.Addr().String())
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		client, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			upstream.Close()
+			return
+		}
+		defer client.Close()
+		defer upstream.Close()
+		_, _ = io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n")
+		go func() { _, _ = io.Copy(upstream, client); upstream.Close() }()
+		_, _ = io.Copy(client, upstream)
+	}))
+	defer proxyServer.Close()
+	var requests atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		fmt.Fprint(w, proxyServer.Listener.Addr().String())
+	}))
+	defer api.Close()
+	pool, err := newProxyPool("", api.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := trustedTestConfig(healthServer)
+	config.HTTPHost = "127.0.0.1"
+	config.proxyPool = pool
+	config, err = config.withProxy(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := config.dial(context.Background(), "192.0.2.1:443", time.Second); err == nil {
+		t.Fatal("expected target failure")
+	}
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("API called %d times, want 1", got)
+	}
+}
+
+func TestProxyErrorTriggersOneRefreshAndCooldown(t *testing.T) {
+	proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusProxyAuthRequired)
+	}))
+	defer proxyServer.Close()
+	var requests atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		fmt.Fprint(w, proxyServer.Listener.Addr().String())
+	}))
+	defer api.Close()
+	pool, err := newProxyPool("", api.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := defaults()
+	config.proxyPool = pool
+	for i := 0; i < 3; i++ {
+		selected, err := config.withProxy(context.Background())
+		if err == nil {
+			_, err = selected.dial(context.Background(), "192.0.2.1:443", time.Second)
+		}
+		if err == nil {
+			t.Fatal("expected proxy error")
+		}
+	}
+	if got := requests.Load(); got != 2 {
+		t.Fatalf("API called %d times, want 2", got)
+	}
+	if len(pool.entries) != 1 {
+		t.Fatal("unverified replacement should remain available for later checks")
+	}
+}
+
+func TestProxyClosesWithoutResponseGetsReplaced(t *testing.T) {
+	expiredProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		connection, _, err := w.(http.Hijacker).Hijack()
+		if err == nil {
+			connection.Close()
+		}
+	}))
+	defer expiredProxy.Close()
+	workingProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		connection, _, err := w.(http.Hijacker).Hijack()
+		if err == nil {
+			defer connection.Close()
+			_, _ = io.WriteString(connection, "HTTP/1.1 200 Connection Established\r\n\r\n")
+		}
+	}))
+	defer workingProxy.Close()
+	var requests atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			fmt.Fprint(w, expiredProxy.Listener.Addr().String())
+			return
+		}
+		fmt.Fprint(w, workingProxy.Listener.Addr().String())
+	}))
+	defer api.Close()
+	pool, err := newProxyPool("", api.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := defaults()
+	config.proxyPool = pool
+	selected, err := config.withProxy(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	connection, err := selected.dial(context.Background(), "192.0.2.1:443", time.Second)
+	if err != nil {
+		t.Fatalf("replacement failed: %v", err)
+	}
+	connection.Close()
+	if got := requests.Load(); got != 2 {
+		t.Fatalf("API called %d times, want 2", got)
+	}
+}
+
+func TestExpiredProxy407RetriesCompleteMeasurement(t *testing.T) {
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if handleTestWebSocket(w, r) {
+			return
+		}
+		fmt.Fprint(w, "h=127.0.0.1\nip=192.0.2.1\ncolo=HKG\n")
+	}))
+	defer upstream.Close()
+	expired := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusProxyAuthRequired)
+	}))
+	defer expired.Close()
+	working := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamConn, err := net.Dial("tcp", upstream.Listener.Addr().String())
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		client, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			upstreamConn.Close()
+			return
+		}
+		defer client.Close()
+		defer upstreamConn.Close()
+		_, _ = io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n")
+		go func() { _, _ = io.Copy(upstreamConn, client); upstreamConn.Close() }()
+		_, _ = io.Copy(client, upstreamConn)
+	}))
+	defer working.Close()
+	var calls atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			fmt.Fprint(w, expired.Listener.Addr().String())
+			return
+		}
+		fmt.Fprint(w, working.Listener.Addr().String())
+	}))
+	defer api.Close()
+	pool, err := newProxyPool("", api.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := trustedTestConfig(upstream)
+	config.HTTPHost = "127.0.0.1"
+	config.proxyPool = pool
+	selected, err := config.withProxy(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ip, port := testEndpoint(t, upstream)
+	result := measure(Target{IP: ip, Port: port}, selected)
+	if !result.OK {
+		t.Fatalf("measurement failed after replacement: %+v", result)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("API called %d times, want 2", got)
+	}
+	if pool.unverified != 0 {
+		t.Fatal("successful measurement should verify replacement")
 	}
 }
 
@@ -84,8 +333,7 @@ func TestHTTPConnectRoutesAllMeasurementStages(t *testing.T) {
 		fmt.Fprint(w, testTraceResponse)
 	}))
 	defer upstream.Close()
-	// TLS test server cannot also serve plain HTTP, so latency uses a separate
-	// direct HTTP target while the same proxy forwards both destinations.
+	// TLS 测试服务器不能同时提供明文 HTTP，因此使用独立的 HTTP 目标；两个目标共用同一代理。
 	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(400) }))
 	defer plain.Close()
 	proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

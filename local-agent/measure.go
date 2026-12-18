@@ -20,12 +20,29 @@ func measure(target Target, config Config) Result {
 }
 
 func measureContext(ctx context.Context, target Target, config Config) Result {
+	result := measureAttempt(ctx, target, config)
+	if result.Error == "" || config.proxyPool == nil || config.proxy == nil || ctx.Err() != nil {
+		return result
+	}
+	replaced, err := config.recoverProxy(ctx, time.Duration(config.TimeoutMs)*time.Millisecond, true)
+	if err != nil {
+		result.Error = fmt.Sprintf("%s；代理检查或更换失败: %v", result.Error, err)
+		result.proxyFailure = true
+		return result
+	}
+	if replaced {
+		return measureAttempt(ctx, target, config)
+	}
+	return result
+}
+
+func measureAttempt(ctx context.Context, target Target, config Config) Result {
 	result := Result{IP: target.IP, Host: target.Host, Port: target.Port, TCPMs: -1, TLSMs: -1, HTTPMs: -1, Latency: -1, TS: time.Now().UnixMilli()}
 	if config.Debug {
 		startedAt := time.Now()
 		defer func() {
-			debugf(config, "延迟测试 ip=%q port=%d samples_ms=%v tcp_ms=%d tls_ms=%d http_ms=%d status=%d colo=%q ok=%t error=%q elapsed=%s",
-				result.IP, result.Port, result.TCPSamplesMs, result.TCPMs, result.TLSMs, result.HTTPMs, result.Status, result.Colo, result.OK, result.Error, time.Since(startedAt).Round(time.Millisecond))
+			debugf(config, "延迟测试 | IP：%s | 端口：%d | TCP样本：%v毫秒 | TCP：%d毫秒 | TLS：%d毫秒 | HTTP：%d毫秒 | 状态码：%d | 机房：%s | 通过：%s | 错误：%s | 耗时：%s",
+				result.IP, result.Port, result.TCPSamplesMs, result.TCPMs, result.TLSMs, result.HTTPMs, result.Status, result.Colo, yesNo(result.OK), logErrorText(result.Error), time.Since(startedAt).Round(time.Millisecond))
 		}()
 	}
 	fail := func(err error) Result { result.Error = err.Error(); return result }
@@ -38,7 +55,7 @@ func measureContext(ctx context.Context, target Target, config Config) Result {
 		var err error
 		connection, err = config.dial(ctx, address, timeout)
 		if err != nil {
-			return fail(fmt.Errorf("TCP probe %d/3: %w", i+1, err))
+			return fail(fmt.Errorf("TCP 探测 %d/3 失败: %w", i+1, err))
 		}
 		elapsedMilliseconds := int64(math.Round(float64(time.Since(connectionStartedAt)) / float64(time.Millisecond)))
 		if elapsedMilliseconds < 1 {
@@ -63,7 +80,7 @@ func measureContext(ctx context.Context, target Target, config Config) Result {
 	sort.Slice(sortedSamples, func(i, j int) bool { return sortedSamples[i] < sortedSamples[j] })
 	result.TCPMs = sortedSamples[1]
 	result.Latency = result.TCPMs
-	// TLS and HTTP times remain cumulative from the third connection's start.
+	// TLS 和 HTTP 耗时均从第三次 TCP 连接开始累计。
 	elapsed := func() int64 {
 		return int64(math.Round(float64(time.Since(connectionStartedAt)) / float64(time.Millisecond)))
 	}
@@ -134,5 +151,8 @@ func measureContext(ctx context.Context, target Target, config Config) Result {
 		return fail(fmt.Errorf("WebSocket 检查失败: %w", err))
 	}
 	result.OK = result.Latency > 0 && result.Latency <= int64(config.LatencyLimit)
+	if result.OK {
+		config.markProxyHealthy()
+	}
 	return result
 }

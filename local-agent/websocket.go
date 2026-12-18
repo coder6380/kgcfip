@@ -19,7 +19,7 @@ import (
 const websocketTestHost = "edt2.pages.dev"
 const websocketGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
-// checkWebSocket verifies the upgrade through the target IP and selected proxy.
+// checkWebSocket 通过指定代理连接目标 IP，验证 WebSocket 握手。
 func checkWebSocket(ctx context.Context, target Target, config Config) error {
 	host := config.wsHost
 	if host == "" {
@@ -80,6 +80,7 @@ func checkWebSocket(ctx context.Context, target Target, config Config) error {
 		response.Header.Get("Sec-WebSocket-Accept") != expected {
 		return fmt.Errorf("测试服务返回无效的握手响应")
 	}
+	debugf(config, "WebSocket 握手成功 | 目标 %s | HTTP 101", address)
 	return nil
 }
 

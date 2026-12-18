@@ -20,14 +20,25 @@ import (
 	"golang.org/x/net/proxy"
 )
 
-type proxyEndpoint struct{ url *url.URL }
+type proxyEndpoint struct {
+	url        *url.URL
+	generation uint64
+}
 type proxyPool struct {
 	mu           sync.Mutex
+	healthMu     sync.Mutex
 	address, api string
 	entries      []proxyEndpoint
-	refreshed    time.Time
+	generation   uint64
+	unverified   uint64
 	next         int
+	nextRefresh  time.Time
+	healthy      map[string]time.Time
+	apiCalls     int
+	notices      logLimiter
 }
+
+const proxyRefreshCooldown = 30 * time.Second
 
 func newProxyPool(address, api string) (*proxyPool, error) {
 	if api != "" {
@@ -102,28 +113,43 @@ func (pool *proxyPool) refresh(ctx context.Context) error {
 		}
 	}
 	if pool.api != "" {
+		pool.apiCalls++
+		startedAt := time.Now()
+		infof("正在请求代理 API | 本次运行第 %d 次", pool.apiCalls)
 		request, _ := http.NewRequestWithContext(ctx, http.MethodGet, pool.api, nil)
 		client := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 		response, err := client.Do(request)
 		if err != nil {
+			errorf("代理 API 请求失败 | 无法连接或请求超时")
 			return errors.New("获取代理池 API 失败")
 		}
 		defer response.Body.Close()
 		if response.StatusCode != 200 {
+			errorf("代理 API 请求失败 | HTTP %d", response.StatusCode)
 			return fmt.Errorf("代理池 API 返回 HTTP %d", response.StatusCode)
 		}
 		data, err := io.ReadAll(io.LimitReader(response.Body, 1024*1024+1))
 		if err != nil || len(data) > 1024*1024 {
+			errorf("代理 API 请求失败 | 响应读取失败或数据过大")
 			return errors.New("读取代理池 API 失败或数据过大")
 		}
+		before := len(entries)
 		if err := add(data); err != nil {
+			errorf("代理 API 请求失败 | 返回的代理列表格式无效")
 			return err
 		}
+		infof("代理 API 请求成功 | 本次返回 %d 个地址 | 耗时 %s", len(entries)-before, time.Since(startedAt).Round(time.Millisecond))
 	}
 	if len(entries) == 0 {
+		pool.notices.warn("empty", "代理池没有可用地址")
 		return errors.New("代理池为空")
 	}
-	pool.entries, pool.refreshed = entries, time.Now()
+	pool.generation++
+	for index := range entries {
+		entries[index].generation = pool.generation
+	}
+	pool.entries = entries
+	pool.next = 0
 	return nil
 }
 
@@ -134,8 +160,8 @@ func (config Config) withProxy(ctx context.Context) (Config, error) {
 	pool := config.proxyPool
 	pool.mu.Lock()
 	defer pool.mu.Unlock()
-	if time.Since(pool.refreshed) >= time.Minute {
-		if err := pool.refresh(ctx); err != nil {
+	if len(pool.entries) == 0 && pool.api != "" {
+		if err := pool.refreshAfterFailure(ctx); err != nil {
 			return config, err
 		}
 	}
@@ -148,7 +174,242 @@ func (config Config) withProxy(ctx context.Context) (Config, error) {
 	return config, nil
 }
 
+// refreshAfterFailure 限制故障期间的代理提取频率，避免耗尽额度。
+// 调用方必须持有 pool.mu。
+func (pool *proxyPool) refreshAfterFailure(ctx context.Context) error {
+	if time.Now().Before(pool.nextRefresh) {
+		pool.notices.warn("cooldown", "代理更换过于频繁，暂缓提取；请检查代理服务和网络")
+		return errors.New("代理更换过于频繁，暂缓获取新代理")
+	}
+	pool.nextRefresh = time.Now().Add(proxyRefreshCooldown)
+	if err := pool.refresh(ctx); err != nil {
+		return err
+	}
+	pool.unverified = pool.generation
+	return nil
+}
+
+// replaceFailed 移除不可用代理；多个扫描同时使用同一代理时只处理一次。
+func (pool *proxyPool) replaceFailed(ctx context.Context, failed proxyEndpoint) (proxyEndpoint, error) {
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	if pool.unverified == failed.generation {
+		hasAlternative := false
+		for _, entry := range pool.entries {
+			if entry.generation != failed.generation || entry.url.String() != failed.url.String() {
+				hasAlternative = true
+				break
+			}
+		}
+		if !hasAlternative {
+			pool.notices.warn("unverified", "新代理验证失败，已暂停继续提取；将继续检查当前代理")
+			return proxyEndpoint{}, errors.New("新获取的代理尚未验证成功，暂停继续提取，请检查代理服务和网络")
+		}
+	}
+	remaining := pool.entries[:0]
+	removed := false
+	for _, entry := range pool.entries {
+		if entry.generation != failed.generation || entry.url.String() != failed.url.String() {
+			remaining = append(remaining, entry)
+		} else {
+			removed = true
+		}
+	}
+	pool.entries = remaining
+	if len(pool.entries) == 0 {
+		if pool.api == "" {
+			return proxyEndpoint{}, errors.New("代理不可用")
+		}
+		if err := pool.refreshAfterFailure(ctx); err != nil {
+			return proxyEndpoint{}, err
+		}
+	}
+	entry := pool.entries[pool.next%len(pool.entries)]
+	pool.next = (pool.next + 1) % len(pool.entries)
+	if removed {
+		infof("已切换代理 | 当前 %s", entry.url.Host)
+	}
+	return entry, nil
+}
+
+type proxyUnavailableError struct{ message string }
+
+func (err *proxyUnavailableError) Error() string { return err.message }
+
+type proxyTunnelError struct{ message string }
+
+func (err *proxyTunnelError) Error() string { return err.message }
+
+type proxyForwardDialer struct {
+	dialer net.Dialer
+	failed bool
+}
+
+func (dialer *proxyForwardDialer) Dial(network, address string) (net.Conn, error) {
+	connection, err := dialer.dialer.Dial(network, address)
+	dialer.failed = err != nil
+	return connection, err
+}
+
+func (dialer *proxyForwardDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	connection, err := dialer.dialer.DialContext(ctx, network, address)
+	dialer.failed = err != nil
+	return connection, err
+}
+
 func (config Config) dial(parent context.Context, address string, timeout time.Duration) (net.Conn, error) {
+	connection, err := config.dialOnce(parent, address, timeout)
+	var unavailable *proxyUnavailableError
+	var tunnelError *proxyTunnelError
+	if err == nil || config.proxyPool == nil || config.proxy == nil || parent.Err() != nil {
+		return connection, err
+	}
+	if !errors.As(err, &unavailable) && !errors.As(err, &tunnelError) {
+		return connection, err
+	}
+	replaced, recoveryErr := config.recoverProxy(parent, timeout, errors.As(err, &tunnelError))
+	if recoveryErr != nil {
+		return nil, fmt.Errorf("更换代理失败: %w", recoveryErr)
+	}
+	if !replaced {
+		return nil, err
+	}
+	return config.dialOnce(parent, address, timeout)
+}
+
+// recoverProxy 在更换代理之前复查原因不明的连接失败。
+func (config Config) recoverProxy(parent context.Context, timeout time.Duration, useHealthyCache bool) (bool, error) {
+	if config.proxyPool == nil || config.proxy == nil || parent.Err() != nil {
+		return false, parent.Err()
+	}
+	pool := config.proxyPool
+	pool.healthMu.Lock()
+	defer pool.healthMu.Unlock()
+	if pool.proxyIsCurrent(*config.proxy) {
+		key := fmt.Sprintf("%d:%s", config.proxy.generation, config.proxy.url.String())
+		if pool.healthy == nil {
+			pool.healthy = make(map[string]time.Time)
+		}
+		if useHealthyCache && time.Now().Before(pool.healthy[key]) {
+			return false, nil
+		}
+		for attempt := 0; attempt < 2; attempt++ {
+			if attempt > 0 {
+				timer := time.NewTimer(500 * time.Millisecond)
+				select {
+				case <-timer.C:
+				case <-parent.Done():
+					timer.Stop()
+					return false, parent.Err()
+				}
+			}
+			if healthErr := config.proxyHealthCheck(parent, timeout); healthErr == nil {
+				debugf(config, "代理复查成功 | 代理 %s | 尝试 %d", config.proxy.url.Host, attempt+1)
+				pool.healthy[key] = time.Now().Add(5 * time.Second)
+				config.markProxyHealthy()
+				return false, nil
+			} else {
+				debugf(config, "代理复查失败 | 代理 %s | 尝试 %d | 错误 %v", config.proxy.url.Host, attempt+1, healthErr)
+			}
+			if parent.Err() != nil {
+				return false, parent.Err()
+			}
+		}
+		pool.notices.warn("health-failure", fmt.Sprintf("代理连续两次复查失败，准备更换 | 代理 %s", config.proxy.url.Host))
+	}
+	replacement, refreshErr := config.proxyPool.replaceFailed(parent, *config.proxy)
+	if refreshErr != nil {
+		return false, refreshErr
+	}
+	*config.proxy = replacement
+	return true, nil
+}
+
+func (config Config) markProxyHealthy() {
+	if config.proxyPool == nil || config.proxy == nil {
+		return
+	}
+	config.proxyPool.mu.Lock()
+	defer config.proxyPool.mu.Unlock()
+	if config.proxyPool.unverified == config.proxy.generation {
+		config.proxyPool.unverified = 0
+	}
+}
+
+func (pool *proxyPool) proxyIsCurrent(endpoint proxyEndpoint) bool {
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	for _, current := range pool.entries {
+		if current.generation == endpoint.generation && current.url.String() == endpoint.url.String() {
+			return true
+		}
+	}
+	return false
+}
+
+// proxyHealthCheck 通过已知服务复查代理，避免单个目标失败时误提取新代理。
+func (config Config) proxyHealthCheck(parent context.Context, timeout time.Duration) error {
+	if timeout > 3*time.Second {
+		timeout = 3 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+	address := net.JoinHostPort(config.HTTPHost, "443")
+	connection, err := config.dialOnce(ctx, address, timeout)
+	if err != nil {
+		return err
+	}
+	defer connection.Close()
+	_ = connection.SetDeadline(time.Now().Add(timeout))
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			connection.Close()
+		case <-done:
+		}
+	}()
+	tlsSettings := tlsConfig(config)
+	tlsSettings.ServerName = config.HTTPHost
+	tlsConnection := tls.Client(connection, tlsSettings)
+	if err := tlsConnection.HandshakeContext(ctx); err != nil {
+		return err
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+config.HTTPHost+config.TracePath, nil)
+	if err != nil {
+		return err
+	}
+	request.Close = true
+	if err := request.Write(tlsConnection); err != nil {
+		return err
+	}
+	response, err := http.ReadResponse(bufio.NewReader(tlsConnection), request)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return fmt.Errorf("代理检查返回 HTTP %d", response.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, 64*1024))
+	if err != nil {
+		return err
+	}
+	fields := make(map[string]string)
+	for _, line := range strings.Split(string(body), "\n") {
+		key, value, found := strings.Cut(line, "=")
+		if found {
+			fields[strings.TrimSpace(key)] = strings.TrimSpace(value)
+		}
+	}
+	if !strings.EqualFold(fields["h"], config.HTTPHost) || net.ParseIP(fields["ip"]) == nil || len(fields["colo"]) != 3 {
+		return errors.New("代理检查返回无效的 trace 响应")
+	}
+	return nil
+}
+
+func (config Config) dialOnce(parent context.Context, address string, timeout time.Duration) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	if config.proxy == nil {
@@ -161,7 +422,8 @@ func (config Config) dial(parent context.Context, address string, timeout time.D
 			password, _ := proxyURL.User.Password()
 			auth = &proxy.Auth{User: proxyURL.User.Username(), Password: password}
 		}
-		dialer, err := proxy.SOCKS5("tcp", proxyURL.Host, auth, &net.Dialer{})
+		forward := &proxyForwardDialer{}
+		dialer, err := proxy.SOCKS5("tcp", proxyURL.Host, auth, forward)
 		if err != nil {
 			return nil, errors.New("SOCKS5 代理初始化失败")
 		}
@@ -171,13 +433,16 @@ func (config Config) dial(parent context.Context, address string, timeout time.D
 		}
 		connection, err := contextDialer.DialContext(ctx, "tcp", address)
 		if err != nil {
-			return nil, errors.New("SOCKS5 代理连接失败")
+			if forward.failed && parent.Err() == nil {
+				return nil, &proxyUnavailableError{message: "SOCKS5 代理连接失败"}
+			}
+			return nil, &proxyTunnelError{message: "SOCKS5 代理连接失败"}
 		}
 		return connection, nil
 	}
 	connection, err := (&net.Dialer{}).DialContext(ctx, "tcp", proxyURL.Host)
 	if err != nil {
-		return nil, errors.New("代理连接失败")
+		return nil, &proxyUnavailableError{message: "代理连接失败"}
 	}
 	done := make(chan struct{})
 	exited := make(chan struct{})
@@ -198,7 +463,7 @@ func (config Config) dial(parent context.Context, address string, timeout time.D
 		tlsConn := tls.Client(connection, &tls.Config{ServerName: proxyURL.Hostname(), MinVersion: tls.VersionTLS12})
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			connection.Close()
-			return nil, errors.New("代理 TLS 连接失败")
+			return nil, &proxyUnavailableError{message: "代理 TLS 连接失败"}
 		}
 		connection = tlsConn
 	}
@@ -209,21 +474,21 @@ func (config Config) dial(parent context.Context, address string, timeout time.D
 	}
 	if err := request.Write(connection); err != nil {
 		connection.Close()
-		return nil, errors.New("代理 CONNECT 请求失败")
+		return nil, &proxyTunnelError{message: "代理 CONNECT 请求失败"}
 	}
 	reader := bufio.NewReader(connection)
 	response, err := http.ReadResponse(reader, request)
 	if err != nil {
 		connection.Close()
-		return nil, errors.New("代理 CONNECT 响应失败")
+		return nil, &proxyTunnelError{message: "代理 CONNECT 响应失败"}
 	}
 	if response.StatusCode != http.StatusOK {
 		connection.Close()
-		return nil, fmt.Errorf("代理 CONNECT 返回 HTTP %d", response.StatusCode)
+		return nil, &proxyTunnelError{message: fmt.Sprintf("代理 CONNECT 返回 HTTP %d", response.StatusCode)}
 	}
 	if reader.Buffered() != 0 {
 		connection.Close()
-		return nil, errors.New("代理 CONNECT 响应无效")
+		return nil, &proxyTunnelError{message: "代理 CONNECT 响应无效"}
 	}
 	_ = connection.SetDeadline(time.Time{})
 	return connection, nil

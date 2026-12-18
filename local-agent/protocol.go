@@ -25,7 +25,7 @@ type Payload struct {
 	Source       string            `json:"source"`
 }
 
-// Numeric fields from the existing web client may be JSON strings.
+// 为兼容现有网页，数值字段也允许使用 JSON 字符串。
 func normalizeNumbers(data []byte, keys ...string) ([]byte, error) {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(data, &fields); err != nil {
@@ -66,6 +66,7 @@ func (t *Target) UnmarshalJSON(data []byte) error {
 }
 
 type Result struct {
+	proxyFailure bool
 	IP           string  `json:"ip"`
 	Port         int     `json:"port"`
 	TCPMs        int64   `json:"tcpMs"`

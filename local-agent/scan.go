@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"log"
 	"net/netip"
 	"sort"
 	"strconv"
@@ -88,9 +87,11 @@ func (s *Server) start(p Payload) (scanResponse, int) {
 }
 func (s *Server) run(targets []Target, c Config) {
 	segments := scanSegments(targets)
-	debugf(c, "开始扫描 网段=%s 目标数=%d 并发=%d 超时=%dms 延迟上限=%dms", segments, len(targets), c.Threads, c.TimeoutMs, c.LatencyLimit)
+	startedAt := time.Now()
+	infof("扫描批次开始 | 网段：%s | 目标数：%d | 并发数：%d | 超时：%d毫秒", segments, len(targets), c.Threads, c.TimeoutMs)
 	var wg sync.WaitGroup
 	var next int
+	var passed, proxyFailures int
 	count := c.Threads
 	if count > len(targets) {
 		count = len(targets)
@@ -111,13 +112,19 @@ func (s *Server) run(targets []Target, c Config) {
 				selected, err := c.withProxy(context.Background())
 				var r Result
 				if err != nil {
-					r = Result{IP: t.IP, Host: t.Host, Port: t.Port, Latency: -1, Error: err.Error()}
+					r = Result{IP: t.IP, Host: t.Host, Port: t.Port, Latency: -1, Error: err.Error(), proxyFailure: true}
 				} else {
 					r = measure(t, selected)
 				}
 				s.state.Lock()
 				s.state.Results = append(s.state.Results, r)
 				s.state.Done++
+				if r.OK {
+					passed++
+				}
+				if r.proxyFailure {
+					proxyFailures++
+				}
 				s.state.Unlock()
 			}
 		}()
@@ -126,12 +133,19 @@ func (s *Server) run(targets []Target, c Config) {
 	s.state.Lock()
 	s.state.Running = false
 	s.state.FinishedAt = time.Now().UnixMilli()
-	log.Printf("扫描网段 %s 完成：%d/%d", segments, s.state.Done, s.state.Total)
+	done, total, stopped := s.state.Done, s.state.Total, s.state.Stop
 	s.state.Unlock()
+	status := "批次完成"
+	if stopped && done < total {
+		status = "批次已停止"
+	}
+	infof("%s | 网段：%s | 已测：%d/%d | 通过：%d | 未通过：%d | 耗时：%.1f秒", status, segments, done, total, passed, done-passed, time.Since(startedAt).Seconds())
+	if proxyFailures > 0 {
+		warnf("本批次有 %d 个目标因代理不可用或代理检查失败未能完成，请检查代理服务和网络", proxyFailures)
+	}
 }
 
-// scanSegments summarizes only the addresses supplied in this batch. The web
-// client does not send the original CIDR, so these are grouping prefixes.
+// scanSegments 按网段汇总当前批次的地址。网页未传入原始 CIDR，这里展示的是分组前缀。
 func scanSegments(targets []Target) string {
 	counts := make(map[string]int)
 	for _, target := range targets {

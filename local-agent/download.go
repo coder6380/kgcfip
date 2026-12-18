@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-// Limit each request to 50 MB; larger requests may be rejected by the endpoint.
+// 单次请求限制为 50 MB，避免请求过大被测速接口拒绝。
 const maxDownloadBytes int64 = 50_000_000
 
 type measurementRequest struct {
@@ -31,18 +31,42 @@ type downloadResult struct {
 	DownloadSpeedMBps float64 `json:"downloadSpeedMBps"`
 }
 
-// measureDownload connects directly to the supplied IP, retaining the
-// Cloudflare hostname for SNI and HTTP routing. The measurement begins when
-// the first response bytes arrive and ends at the time limit. Completed
-// responses are followed by another request while the sample is running.
-func measureDownload(ctx context.Context, measurement measurementRequest, cfg Config) (result downloadResult, resultErr error) {
+// measureDownload 连接指定 IP，启用代理池时通过代理连接，并保留 Cloudflare 主机名用于 SNI 和 HTTP 路由。
+// 收到首批响应数据后开始计时；单次请求结束后继续请求，直到采样时间结束。
+func measureDownload(ctx context.Context, measurement measurementRequest, cfg Config) (downloadResult, error) {
+	result, err := measureDownloadOnce(ctx, measurement, cfg)
+	if err == nil {
+		cfg.markProxyHealthy()
+	}
+	if err == nil || cfg.proxyPool == nil || cfg.proxy == nil || ctx.Err() != nil {
+		return result, err
+	}
+	replaced, recoveryErr := cfg.recoverProxy(ctx, time.Duration(cfg.TimeoutMs)*time.Millisecond, true)
+	if recoveryErr != nil {
+		return result, fmt.Errorf("%w; 代理检查或更换失败: %v", err, recoveryErr)
+	}
+	if replaced {
+		result, err = measureDownloadOnce(ctx, measurement, cfg)
+		if err == nil {
+			cfg.markProxyHealthy()
+		}
+		return result, err
+	}
+	return result, err
+}
+
+func measureDownloadOnce(ctx context.Context, measurement measurementRequest, cfg Config) (result downloadResult, resultErr error) {
 	result = downloadResult{IP: measurement.IP, Port: measurement.Port}
 	if cfg.Debug {
 		startedAt := time.Now()
 		defer func() {
-			debugf(cfg, "下载测试 ip=%q port=%d requested_ms=%d bytes=%d sampled_ms=%.1f speed_MBps=%.2f ok=%t error=%q elapsed=%s",
-				measurement.IP, measurement.Port, measurement.DurationMs, result.Bytes, result.DurationMs, result.DownloadSpeedMBps, result.OK,
-				fmt.Sprint(resultErr), time.Since(startedAt).Round(time.Millisecond))
+			errorMessage := ""
+			if resultErr != nil {
+				errorMessage = resultErr.Error()
+			}
+			debugf(cfg, "下载测试 | IP：%s | 端口：%d | 设定时长：%d毫秒 | 字节数：%d | 实际时长：%.1f毫秒 | 速度：%.2f MB/s | 通过：%s | 错误：%s | 总耗时：%s",
+				measurement.IP, measurement.Port, measurement.DurationMs, result.Bytes, result.DurationMs, result.DownloadSpeedMBps, yesNo(result.OK),
+				logErrorText(errorMessage), time.Since(startedAt).Round(time.Millisecond))
 		}()
 	}
 	address := net.JoinHostPort(strings.Trim(measurement.IP, "[]"), strconv.Itoa(measurement.Port))
@@ -72,7 +96,7 @@ func measureDownload(ctx context.Context, measurement measurementRequest, cfg Co
 	}()
 	url := "https://" + cfg.HTTPHost + "/__down?bytes=" + strconv.FormatInt(maxDownloadBytes, 10)
 
-	// Each response is bounded; the total is bounded by the sampling duration.
+	// 单次响应受大小限制，总下载量由采样时长限制。
 	for {
 		if ctx.Err() != nil {
 			return result, ctx.Err()
