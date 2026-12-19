@@ -40,6 +40,7 @@ type statusResponse struct {
 	AgentID          string       `json:"agentId"`
 	ProxyPoolEnabled bool         `json:"proxyPoolEnabled"`
 	Running          bool         `json:"running"`
+	Paused           bool         `json:"paused"`
 	Task             *taskSummary `json:"task"`
 }
 
@@ -47,6 +48,7 @@ type progressResponse struct {
 	OK         bool     `json:"ok"`
 	TaskID     *string  `json:"taskId"`
 	Running    bool     `json:"running"`
+	Paused     bool     `json:"paused"`
 	Done       int      `json:"done"`
 	Total      int      `json:"total"`
 	Since      int      `json:"since"`
@@ -59,6 +61,18 @@ type progressResponse struct {
 type stopResponse struct {
 	OK      bool   `json:"ok"`
 	Stopped bool   `json:"stopped"`
+	Message string `json:"message,omitempty"`
+}
+
+type pauseResponse struct {
+	OK      bool   `json:"ok"`
+	Paused  bool   `json:"paused"`
+	Message string `json:"message,omitempty"`
+}
+
+type resumeResponse struct {
+	OK      bool   `json:"ok"`
+	Resumed bool   `json:"resumed"`
 	Message string `json:"message,omitempty"`
 }
 
@@ -154,6 +168,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleScan(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == "/progress":
 		s.handleProgress(w, r)
+	case r.Method == http.MethodPost && r.URL.Path == "/pause":
+		s.handlePause(w)
+	case r.Method == http.MethodPost && r.URL.Path == "/resume":
+		s.handleResume(w)
 	case r.Method == http.MethodPost && r.URL.Path == "/stop":
 		s.handleStop(w)
 	case r.Method == http.MethodPost && r.URL.Path == "/latency":
@@ -168,7 +186,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleStatus(w http.ResponseWriter) {
 	hostname, _ := os.Hostname()
 	s.state.Lock()
-	response := statusResponse{OK: true, Service: "kgcfip-agent", Version: version, AgentID: hostname, Running: s.state.Running, ProxyPoolEnabled: s.cfg.proxyPool != nil}
+	response := statusResponse{OK: true, Service: "kgcfip-agent", Version: version, AgentID: hostname, Running: s.state.Running, Paused: s.state.Running && s.state.Paused, ProxyPoolEnabled: s.cfg.proxyPool != nil}
 	if s.state.Running {
 		response.Task = &taskSummary{TaskID: s.state.TaskID, Done: s.state.Done, Total: s.state.Total, StartedAt: s.state.StartedAt}
 	}
@@ -198,7 +216,7 @@ func (s *Server) handleProgress(w http.ResponseWriter, r *http.Request) {
 		index = len(st.Results)
 	}
 	results := append([]Result{}, st.Results[index:]...)
-	response := progressResponse{OK: true, Running: st.Running, Done: st.Done, Total: st.Total,
+	response := progressResponse{OK: true, Running: st.Running, Paused: st.Running && st.Paused, Done: st.Done, Total: st.Total,
 		Since: since, Count: len(results), Results: results, StartedAt: st.StartedAt, FinishedAt: st.FinishedAt}
 	if st.TaskID != "" {
 		id := st.TaskID
@@ -208,12 +226,58 @@ func (s *Server) handleProgress(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, response)
 }
 
+func (s *Server) handlePause(w http.ResponseWriter) {
+	s.state.Lock()
+	running := s.state.Running && !s.state.Stop
+	changed := false
+	taskID := s.state.TaskID
+	if running && !s.state.Paused {
+		s.state.Paused = true
+		changed = true
+	}
+	paused := running && s.state.Paused
+	s.state.Unlock()
+	debugf(s.cfg, "暂停扫描 | 任务编号：%s | 状态变更：%s", taskID, yesNo(changed))
+	if changed {
+		infof("已收到暂停扫描请求，等待当前目标结束后暂停")
+	}
+	response := pauseResponse{OK: true, Paused: paused}
+	if !running {
+		response.Message = "当前没有运行中的任务"
+	}
+	writeJSON(w, http.StatusOK, response)
+}
+
+func (s *Server) handleResume(w http.ResponseWriter) {
+	s.state.Lock()
+	running := s.state.Running && !s.state.Stop
+	resumed := false
+	taskID := s.state.TaskID
+	if running && s.state.Paused {
+		s.state.Paused = false
+		s.state.signalLocked()
+		resumed = true
+	}
+	s.state.Unlock()
+	debugf(s.cfg, "继续扫描 | 任务编号：%s | 状态变更：%s", taskID, yesNo(resumed))
+	if resumed {
+		infof("已继续扫描任务")
+	}
+	response := resumeResponse{OK: true, Resumed: resumed}
+	if !running {
+		response.Message = "当前没有运行中的任务"
+	}
+	writeJSON(w, http.StatusOK, response)
+}
+
 func (s *Server) handleStop(w http.ResponseWriter) {
 	s.state.Lock()
 	running := s.state.Running
 	taskID := s.state.TaskID
 	if running {
 		s.state.Stop = true
+		s.state.Paused = false
+		s.state.signalLocked()
 	}
 	s.state.Unlock()
 	debugf(s.cfg, "停止扫描 | 任务编号：%s | 任务运行中：%s", taskID, yesNo(running))

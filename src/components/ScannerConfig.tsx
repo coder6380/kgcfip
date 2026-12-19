@@ -1,4 +1,4 @@
-import { inspectExistingAgentTask, scanWithAgent, stopExistingAgentTask } from '../utils/agentScan';
+import { AgentTaskReplacedError, inspectExistingAgentTask, scanWithAgent, stopExistingAgentTask } from '../utils/agentScan';
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import { CloudflareIps, getThirdPartySourceList, getThirdPartySourceIps } from '../api';
@@ -43,6 +43,8 @@ import { isColoSelectable, isRegionCountrySelectable, isRegionQualifiedResult, m
 import { assignScanPort, parseThirdPartySource, type ScannerIpSource } from '../utils/scannerTarget';
 import {
     probeLocalAgent,
+    pauseAgentScan,
+    resumeAgentScan,
     DEFAULT_AGENT_PORT,
     DEFAULT_AGENT_URL,
     normalizeAgentUrl,
@@ -68,9 +70,8 @@ function readRecovery(): ScanRecovery | null {
         return value?.version === 1 && typeof value.baseUrl === 'string' && Array.isArray(value.results) ? value : null;
     } catch { return null; }
 }
-function writeRecovery(value: ScanRecovery): void {
-    try { sessionStorage.setItem(RECOVERY_KEY, JSON.stringify(value)); }
-    catch { throw new Error('无法保存扫描进度，请检查浏览器存储空间'); }
+function removeRecoveryStorage(): void {
+    try { sessionStorage.removeItem(RECOVERY_KEY); } catch { /* 忽略浏览器存储异常 */ }
 }
 
 interface IpScannerConfigAndControlProps {
@@ -187,9 +188,20 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress, activeTab
             ? `http://127.0.0.1:${localStorage.getItem('LOCAL_AGENT_PORT')}` : DEFAULT_AGENT_URL)
     );
     const agentStopRef = useRef(false);
+    const agentPausedRef = useRef(false);
+    const agentPauseResolversRef = useRef<Array<() => void>>([]);
+    const activeAgentUrlRef = useRef<string | null>(null);
     const agentModeRef = useRef(false);
-    // 当前这一轮是否走本地 Agent（需要触发重渲染以隐藏不支持的暂停按钮）
-    const [agentActive, setAgentActive] = useState(false);
+    const wakeAgentWaiters = useCallback(() => {
+        const resolvers = agentPauseResolversRef.current;
+        agentPauseResolversRef.current = [];
+        resolvers.forEach(resolve => resolve());
+    }, []);
+    const clearRecovery = useCallback(() => {
+        removeRecoveryStorage();
+        recoveryRef.current = null;
+        setRecoveryAvailable(false);
+    }, []);
     useEffect(() => { onScanStateChange(isScanning || isPreparing || !!existingTask?.running); }, [isScanning, isPreparing, existingTask?.running, onScanStateChange]);
 
     /** 探测本机 127.0.0.1 上的 Agent 服务 */
@@ -200,10 +212,13 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress, activeTab
             const r = await probeLocalAgent(address);
             if (requestId !== probeRequestRef.current) return;
             setAgentProbe(r);
-            if (r.online && !r.status.running) setExistingTask(null);
+            if (!r.online || !r.status.running) setExistingTask(null);
             if (r.online && !silent) showToast('已连接到 Agent 服务', 'success');
         } catch {
-            if (requestId === probeRequestRef.current) setAgentProbe({ online: false, reason: 'offline' });
+            if (requestId === probeRequestRef.current) {
+                setAgentProbe({ online: false, reason: 'offline' });
+                setExistingTask(null);
+            }
         } finally {
             if (requestId === probeRequestRef.current) setAgentChecking(false);
         }
@@ -242,12 +257,19 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress, activeTab
                 else setAgentProbe(previous => previous?.online && previous.baseUrl === baseUrl
                     ? { ...previous, status: { ...previous.status, running: false, task: null } } : previous);
             } catch (error) {
-                if (!cancelled) setExistingTask({ taskId, done: status.task!.done, total: status.task!.total, running: true, error: error instanceof Error ? error.message : '无法读取任务进度' });
+                if (cancelled) return;
+                // Agent 离线或任务已变更时解除锁死，避免 existingTask.running 永远停在 true
+                setExistingTask(null);
+                if (error instanceof AgentTaskReplacedError) {
+                    void checkAgent(baseUrl, true);
+                } else {
+                    setAgentProbe({ online: false, reason: 'offline' });
+                }
             }
         };
         void poll();
         return () => { cancelled = true; if (timer) clearTimeout(timer); };
-    }, [activeTab, agentProbe, isScanning, isPreparing]);
+    }, [activeTab, agentProbe, isScanning, isPreparing, checkAgent]);
 
     const stopExistingTask = async () => {
         if (!existingTask?.running || !agentProbe?.online) return;
@@ -601,10 +623,14 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress, activeTab
     };
 
     const handleScan = async (recovery?: ScanRecovery) => {
-        if (!recovery && activeTab === 'local' && (agentProbe?.online && agentProbe.status.running || existingTask?.running)) return;
+        if (!recovery && activeTab === 'local' && ((agentProbe?.online && agentProbe.status.running) || existingTask?.running || recoveryAvailable)) return;
         cancelPreparingRef.current = false;
         scanStopRequestedRef.current = false;
         agentStopRef.current = false;
+        agentPausedRef.current = false;
+        wakeAgentWaiters();
+        setIsPaused(false);
+        setPausedAt(null);
 
         const resultsFound: ScanResult[] = recovery ? [...recovery.results] : [];
         let scanStarted = false;
@@ -688,7 +714,7 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress, activeTab
 
             const agentReady = activeTab === 'local';
             agentModeRef.current = agentReady;
-            setAgentActive(agentReady);
+            activeAgentUrlRef.current = agentReady && agentProbe?.online ? agentProbe.baseUrl : null;
 
             const onProgress = (result: ScanResult) => {
                 scanAttemptCount++;
@@ -700,6 +726,8 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress, activeTab
                     onScanProgress([...resultsFound]);
                     if (agentReady && resultsFound.length >= targetAvailableCount && !agentStopRef.current) {
                         agentStopRef.current = true;
+                        agentPausedRef.current = false;
+                        wakeAgentWaiters();
                     }
                 } else if (result.isAvailable) {
                     setRegionMismatchCount(++mismatchCount);
@@ -748,9 +776,21 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress, activeTab
                     total: candidatePoolCount, progress: 0, mismatch: 0, failures: 0,
                     results: [], startedAt: Date.now(),
                 };
-                writeRecovery(checkpoint);
-                recoveryRef.current = checkpoint;
-                setRecoveryAvailable(true);
+                let recoveryStorageDisabled = false;
+                const saveCheckpoint = (value: ScanRecovery) => {
+                    if (recoveryStorageDisabled) return;
+                    try {
+                        sessionStorage.setItem(RECOVERY_KEY, JSON.stringify(value));
+                        recoveryRef.current = value;
+                        setRecoveryAvailable(true);
+                    } catch {
+                        // 存储写满时清理不完整快照并降级继续扫描，避免异常锁死界面
+                        recoveryStorageDisabled = true;
+                        clearRecovery();
+                        showToast('浏览器存储空间不足，已关闭本次自动续扫记录（不影响当前扫描）', 'warning');
+                    }
+                };
+                saveCheckpoint(checkpoint);
                 await scanWithAgent({
                     baseUrl: agentProbe.baseUrl,
                     nextTarget: () => {
@@ -762,22 +802,30 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress, activeTab
                     latencyLimit: val.latencyLimitNum,
                     source: effectiveSource,
                     shouldStop: () => agentStopRef.current,
+                    shouldPause: () => agentPausedRef.current,
+                    waitIfPaused: () => new Promise<void>(resolve => {
+                        if (!agentPausedRef.current || agentStopRef.current) {
+                            resolve();
+                            return;
+                        }
+                        agentPauseResolversRef.current.push(resolve);
+                    }),
                     onProgress: result => onProgress(toScanResult(result)),
                     resumeBatch: checkpoint.pending?.taskId ? { taskId: checkpoint.pending.taskId, since: checkpoint.pending.since } : undefined,
                     onBatchPrepared: () => {
                         checkpoint.pool = prepared.candidateSource?.snapshot();
                         checkpoint.targetIndex = targetIndex;
                         checkpoint.pending = { taskId: null, since: 0 };
-                        writeRecovery(checkpoint);
+                        saveCheckpoint(checkpoint);
                     },
-                    onBatchStarted: taskId => { checkpoint.pending = { taskId, since: 0 }; writeRecovery(checkpoint); },
+                    onBatchStarted: taskId => { checkpoint.pending = { taskId, since: 0 }; saveCheckpoint(checkpoint); },
                     onBatchResult: since => {
-                        checkpoint.pending = { taskId: checkpoint.pending!.taskId, since };
+                        checkpoint.pending = { taskId: checkpoint.pending?.taskId ?? null, since };
                         checkpoint.progress = scanAttemptCount; checkpoint.mismatch = mismatchCount;
                         checkpoint.failures = failureCount; checkpoint.results = [...resultsFound];
-                        writeRecovery(checkpoint);
+                        saveCheckpoint(checkpoint);
                     },
-                    onBatchFinished: () => { checkpoint.pending = null; writeRecovery(checkpoint); },
+                    onBatchFinished: () => { checkpoint.pending = null; saveCheckpoint(checkpoint); },
                 });
             } else {
                 const scanner = new BatchScanner(
@@ -799,15 +847,18 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress, activeTab
             setProgress(scanAttemptCount);
             setIsStopping(false);
             setIsPaused(false);
-            setAgentActive(false);
+            setPausedAt(null);
+            agentPausedRef.current = false;
+            wakeAgentWaiters();
             agentModeRef.current = false;
+            activeAgentUrlRef.current = null;
             scannerRef.current?.stop();
             setNow(Date.now());
             onScanComplete(sortedResults);
             if (agentReady) {
                 try { sessionStorage.setItem('kgcfip.scanResults', JSON.stringify(sortedResults)); }
-                catch { throw new Error('无法保存扫描结果，请检查浏览器存储空间'); }
-                sessionStorage.removeItem(RECOVERY_KEY); recoveryRef.current = null; setRecoveryAvailable(false);
+                catch { showToast('浏览器存储空间不足，结果已显示在页面但未能写入刷新缓存', 'warning'); }
+                clearRecovery();
                 if (agentProbe?.online) await checkAgent(agentProbe.baseUrl, true);
             }
             setIsScanning(false);
@@ -834,13 +885,25 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress, activeTab
             setIsScanning(false);
             setIsPreparing(false);
             setIsPaused(false);
+            setPausedAt(null);
             setIsStopping(false);
-            setAgentActive(false);
+            agentPausedRef.current = false;
+            wakeAgentWaiters();
             agentModeRef.current = false;
+            activeAgentUrlRef.current = null;
             scannerRef.current?.stop();
             setNow(Date.now());
             if (scanStarted) onScanComplete(resultsFound.sort((a, b) => a.latency - b.latency));
             const errorMessage = error instanceof Error ? error.message : '未知错误';
+            // 若任务已丢失/被替换，或提交前就失败（无 taskId），清理失效快照防止锁死界面
+            const currentRecovery = recoveryRef.current;
+            if (
+                error instanceof AgentTaskReplacedError ||
+                (activeTab === 'local' && currentRecovery?.pending && !currentRecovery.pending.taskId) ||
+                errorMessage.includes('无法保存扫描')
+            ) {
+                clearRecovery();
+            }
             const message = `${scanStarted ? '扫描异常中断' : '候选加载失败'}：${errorMessage}`;
             setScanOutcome({
                 kind: 'error',
@@ -861,25 +924,36 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress, activeTab
         recoveryAttemptedRef.current = true;
         onScanComplete([...recovery.results]);
         if (recovery.pending && !recovery.pending.taskId) {
-            showToast('刷新时任务正在提交，无法确认 Agent 任务归属；请先检测并停止当前批次', 'error');
+            showToast('刷新时任务正在提交，无法确认 Agent 任务归属；可点击「放弃续扫」恢复操作', 'error');
             return;
         }
         void handleScan(recovery);
     }, [activeTab, agentProbe]);
 
     const discardRecovery = () => {
-        sessionStorage.removeItem(RECOVERY_KEY);
-        recoveryRef.current = null;
-        setRecoveryAvailable(false);
+        clearRecovery();
         if (agentProbe?.online) void checkAgent(agentProbe.baseUrl, true);
+    };
+
+    const resumeRecovery = () => {
+        const recovery = recoveryRef.current;
+        if (!recovery || !agentProbe?.online || agentProbe.baseUrl !== recovery.baseUrl) return;
+        if (recovery.pending && !recovery.pending.taskId) {
+            showToast('该记录提交状态不明确，请点击「放弃续扫」后重新开始', 'warning');
+            return;
+        }
+        void handleScan(recovery);
     };
 
     const handleStopScan = () => {
         scanStopRequestedRef.current = true;
         setIsStopping(true);
         setIsPaused(false);
-        if (agentModeRef.current && agentProbe?.online) {
+        setPausedAt(null);
+        if (agentModeRef.current) {
             agentStopRef.current = true;
+            agentPausedRef.current = false;
+            wakeAgentWaiters();
         }
         if (scannerRef.current) {
             scannerRef.current.stop();
@@ -887,6 +961,23 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress, activeTab
     };
 
     const handlePause = () => {
+        if (agentModeRef.current) {
+            agentPausedRef.current = true;
+            setPausedAt(Date.now());
+            setIsPaused(true);
+            const url = activeAgentUrlRef.current;
+            if (url) {
+                void pauseAgentScan(url).then(status => {
+                    if (!agentPausedRef.current) return;
+                    if (status === 'unsupported') {
+                        showToast('当前 Agent 版本不支持批次内暂停，将在本批完成后暂停', 'warning');
+                    } else if (status === 'failed') {
+                        showToast('暂停请求未能送达 Agent，将在本批完成后暂停', 'warning');
+                    }
+                });
+            }
+            return;
+        }
         if (scannerRef.current) {
             scannerRef.current.pause();
         }
@@ -895,15 +986,24 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress, activeTab
     };
 
     const handleResume = () => {
-        if (scannerRef.current && pausedAt !== null) {
+        if (pausedAt !== null) {
             // 将暂停时长补偿到 startTime，使已用时连续、预计剩余准确
             setStartTime((prev) => (prev !== null ? prev + (Date.now() - pausedAt) : prev));
         }
         setPausedAt(null);
+        setIsPaused(false);
+        if (agentModeRef.current) {
+            agentPausedRef.current = false;
+            wakeAgentWaiters();
+            const url = activeAgentUrlRef.current;
+            if (url) {
+                void resumeAgentScan(url);
+            }
+            return;
+        }
         if (scannerRef.current) {
             scannerRef.current.resume();
         }
-        setIsPaused(false);
     };
 
     // 扫描进行中且未暂停时，每 1 秒刷新 now 以更新已用时间
@@ -1249,20 +1349,6 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress, activeTab
                                     </ol>
                                 </>
                             )}
-                            {existingTask && (
-                                <div role="status" className="mt-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-900/20 dark:text-amber-200">
-                                    <p className="font-medium">{existingTask.running ? `Agent 当前批次：${existingTask.done} / ${existingTask.total}` : `Agent 当前批次已结束：${existingTask.done} / ${existingTask.total}`}</p>
-                                    <p className="mt-1">页面刷新后无法恢复之前的完整扫描和结果。当前批次结束后可重新开始；此任务也可能来自其他页面。</p>
-                                    {existingTask.error && <p className="mt-1">{existingTask.error}，请重新检测服务。</p>}
-                                    {existingTask.running && <button type="button" onClick={() => void stopExistingTask()} disabled={stoppingExisting} className="mt-2 rounded-md border border-amber-400 px-3 py-1.5 font-medium hover:bg-amber-100 disabled:opacity-50 dark:hover:bg-amber-900/40">{stoppingExisting ? '正在停止…' : '停止当前批次'}</button>}
-                                </div>
-                            )}
-                            {recoveryAvailable && !isScanning && !isPreparing && (
-                                <div role="status" className="mt-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-900/20 dark:text-amber-200">
-                                    <p>存在未完成的扫描记录。连接原 Agent 后会尝试恢复；如果任务已丢失或提交状态不明确，可放弃续扫，已显示的结果会保留。</p>
-                                    <button type="button" onClick={discardRecovery} className="mt-2 rounded-md border border-amber-400 px-3 py-1.5 font-medium hover:bg-amber-100 dark:hover:bg-amber-900/40">放弃续扫</button>
-                                </div>
-                            )}
                         </div>
                     </div>
                     </div>
@@ -1305,17 +1391,64 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress, activeTab
                 </div>
             )}
 
+            {activeTab === 'local' && existingTask && !isScanning && !isPreparing && (
+                <div role="status" className="mb-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-900/20 dark:text-amber-200">
+                    <p className="font-medium">{existingTask.running ? `Agent 当前批次：${existingTask.done} / ${existingTask.total}` : `Agent 当前批次已结束：${existingTask.done} / ${existingTask.total}`}</p>
+                    <p className="mt-1">页面刷新后无法恢复之前的完整扫描和结果。当前批次结束后可重新开始；此任务也可能来自其他页面。</p>
+                    {existingTask.error && <p className="mt-1">{existingTask.error}，请重新检测服务。</p>}
+                    {existingTask.running && (
+                        <button type="button" onClick={() => void stopExistingTask()} disabled={stoppingExisting} className="mt-2 rounded-md border border-amber-400 px-3 py-1.5 font-medium hover:bg-amber-100 disabled:opacity-50 dark:hover:bg-amber-900/40">
+                            {stoppingExisting ? '正在停止…' : '停止当前批次'}
+                        </button>
+                    )}
+                </div>
+            )}
+            {activeTab === 'local' && recoveryAvailable && !isScanning && !isPreparing && (() => {
+                const recovery = recoveryRef.current;
+                const sameAgent = !!agentProbe?.online && !!recovery && agentProbe.baseUrl === recovery.baseUrl;
+                const ambiguousPending = !!recovery?.pending && !recovery.pending.taskId;
+                const canResume = sameAgent && !ambiguousPending && !(agentProbe?.online && agentProbe.status.running);
+                return (
+                    <div role="status" className="mb-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-900/20 dark:text-amber-200">
+                        <p className="font-medium">存在未完成的扫描记录（已找到 {recovery?.results.length ?? 0} 个结果）</p>
+                        <p className="mt-1">
+                            {ambiguousPending
+                                ? '上次中断时任务正在提交，无法确认 Agent 任务归属；请先放弃续扫后再开始新测试。'
+                                : recovery && !sameAgent
+                                    ? `该记录来自 ${recovery.baseUrl}，与当前连接地址不一致；可切回原地址恢复或直接放弃续扫。`
+                                    : '连接原 Agent 后可继续恢复；若任务已失效或想重新开始，请点击「放弃续扫」（已显示结果会保留）。'}
+                        </p>
+                        <div className="mt-2 flex flex-wrap gap-2">
+                            {canResume && (
+                                <button type="button" onClick={resumeRecovery} className="rounded-md bg-amber-600 px-3 py-1.5 font-medium text-white hover:bg-amber-700">
+                                    继续恢复
+                                </button>
+                            )}
+                            <button type="button" onClick={discardRecovery} className="rounded-md border border-amber-400 px-3 py-1.5 font-medium hover:bg-amber-100 dark:hover:bg-amber-900/40">
+                                放弃续扫
+                            </button>
+                        </div>
+                    </div>
+                );
+            })()}
+
             <div className="mb-2 flex justify-center" >
-                <button onClick={() => void handleScan()} disabled={isScanning || isPreparing || (activeTab === 'local' && (!agentProbe?.online || agentProbe.status.running || !!existingTask?.running || !!recoveryRef.current))} className="flex flex-1 justify-center items-center bg-indigo-600 text-white font-semibold py-3 px-4 rounded-lg hover:bg-indigo-700 transition-colors disabled:bg-gray-400 disabled:cursor-not-allowed">
+                <button onClick={() => void handleScan()} disabled={isScanning || isPreparing || (activeTab === 'local' && (!agentProbe?.online || agentProbe.status.running || !!existingTask?.running || recoveryAvailable))} className="flex flex-1 justify-center items-center bg-indigo-600 text-white font-semibold py-3 px-4 rounded-lg hover:bg-indigo-700 transition-colors disabled:bg-gray-400 disabled:cursor-not-allowed">
                     {isPreparing ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <Play className="w-4 h-4 mr-2" />}
                     {isPreparing
                         ? (ipSource === 'third' && prepareTotal > 0
                             ? `解析源 ${prepareDone}/${prepareTotal}`
                             : '准备中...')
                             : isScanning
-                                ? `测试中... (${progress}/${total})`
+                                ? (isPaused ? `已暂停 (${progress}/${total})` : `测试中... (${progress}/${total})`)
                                 : (activeTab === 'local'
-                                    ? (agentProbe?.online ? (agentProbe.status.running || existingTask?.running ? 'Agent 正在执行任务' : '开始测试（Agent）') : 'Agent 未连接')
+                                    ? (!agentProbe?.online
+                                        ? 'Agent 未连接'
+                                        : agentProbe.status.running || existingTask?.running
+                                            ? 'Agent 正在执行任务'
+                                            : recoveryAvailable
+                                                ? '请先处理未完成记录'
+                                                : '开始测试（Agent）')
                                     : '开始测试（浏览器）')}
                 </button>
                 {isPreparing && (
@@ -1366,14 +1499,6 @@ export function ScannerConfig({ cfIps, onScanComplete, onScanProgress, activeTab
                                     >
                                         <Play className="w-4 h-4" />
                                     </button>
-                                ) : agentActive ? (
-                                    <span
-                                        aria-label="Agent 模式不支持暂停"
-                                        title="Agent 模式暂不支持暂停，可使用「停止测试」"
-                                        className="flex h-9 w-9 cursor-not-allowed items-center justify-center rounded-md bg-gray-100 text-gray-300 dark:bg-gray-700 dark:text-gray-500"
-                                    >
-                                        <Pause className="w-4 h-4" />
-                                    </span>
                                 ) : (
                                     <button
                                         type="button"

@@ -563,3 +563,274 @@ func TestSOCKS5ConnectsToTarget(t *testing.T) {
 		t.Fatal("SOCKS proxy did not finish")
 	}
 }
+
+func TestConcurrentIndeterminateChecksShareFlightAndBackoff(t *testing.T) {
+	var healthConnects atomic.Int32
+	firstStarted := make(chan struct{})
+	var startOnce sync.Once
+	release := make(chan struct{})
+	proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host == "127.0.0.1:443" {
+			healthConnects.Add(1)
+			startOnce.Do(func() { close(firstStarted) })
+			<-release
+		}
+		connection, _, err := w.(http.Hijacker).Hijack()
+		if err == nil {
+			connection.Close()
+		}
+	}))
+	defer proxyServer.Close()
+	pool, err := newProxyPool(proxyServer.Listener.Addr().String(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := defaults()
+	base.HTTPHost = "127.0.0.1"
+	base.proxyPool = pool
+
+	const workers = 16
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	// 先启动一个请求，确保它进入复查流程后再并发加入其余请求。
+	firstCfg, err := base.withProxy(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, err := firstCfg.recoverProxy(context.Background(), true)
+		errs <- err
+	}()
+	select {
+	case <-firstStarted:
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("首个代理复查未启动")
+	}
+	for i := 1; i < workers; i++ {
+		cfg, err := base.withProxy(context.Background())
+		if err != nil {
+			close(release)
+			t.Fatal(err)
+		}
+		wg.Add(1)
+		go func(c Config) {
+			defer wg.Done()
+			_, err := c.recoverProxy(context.Background(), true)
+			errs <- err
+		}(cfg)
+	}
+	// 给并发等待者留出加入同一个复查任务的时间。
+	time.Sleep(100 * time.Millisecond)
+	close(release)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err == nil {
+			t.Fatal("预期返回不明确错误")
+		}
+	}
+	if got := healthConnects.Load(); got != 2 {
+		t.Fatalf("并发复查连接次数 = %d，预期合并为 2 次", got)
+	}
+	// 退避窗口内再次调用应直接返回缓存错误，不触发新一轮复查。
+	followUpCfg, err := base.withProxy(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	startedAt := time.Now()
+	if _, err := followUpCfg.recoverProxy(context.Background(), true); err == nil {
+		t.Fatal("预期命中退避缓存并返回错误")
+	}
+	if time.Since(startedAt) > 200*time.Millisecond {
+		t.Fatalf("退避缓存未立即返回，耗时 %s", time.Since(startedAt))
+	}
+	if got := healthConnects.Load(); got != 2 {
+		t.Fatalf("退避窗口内触发了额外复查，总连接次数 = %d", got)
+	}
+}
+
+func TestRecoveryWaiterCancellationDoesNotBlockOrAbortSharedFlight(t *testing.T) {
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-release
+		connection, _, err := w.(http.Hijacker).Hijack()
+		if err == nil {
+			connection.Close()
+		}
+	}))
+	defer proxyServer.Close()
+	pool, err := newProxyPool(proxyServer.Listener.Addr().String(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := defaults()
+	base.HTTPHost = "127.0.0.1"
+	base.proxyPool = pool
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	cfg1, _ := base.withProxy(context.Background())
+	done1 := make(chan error, 1)
+	go func() {
+		_, err := cfg1.recoverProxy(ctx1, true)
+		done1 <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("复查未启动")
+	}
+	cfg2, _ := base.withProxy(context.Background())
+	done2 := make(chan error, 1)
+	go func() {
+		_, err := cfg2.recoverProxy(context.Background(), true)
+		done2 <- err
+	}()
+	// 确保第二个等待者已加入共享复查。
+	time.Sleep(50 * time.Millisecond)
+	cancel1()
+	select {
+	case err := <-done1:
+		if err != context.Canceled {
+			close(release)
+			t.Fatalf("已取消等待者返回 %v，预期 context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		close(release)
+		t.Fatal("已取消等待者未立即返回")
+	}
+	close(release)
+	select {
+	case err := <-done2:
+		if err == nil || err == context.Canceled {
+			t.Fatalf("未取消等待者应收到共享复查结果，实际返回 %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("未取消等待者未完成")
+	}
+}
+
+func TestRecoveryAuthFailureBypassesIndeterminateBackoffOnly(t *testing.T) {
+	var returnAuthFail atomic.Bool
+	var healthConnects atomic.Int32
+	proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		healthConnects.Add(1)
+		if returnAuthFail.Load() {
+			w.WriteHeader(providerProxyAuthFailed435)
+			return
+		}
+		connection, _, err := w.(http.Hijacker).Hijack()
+		if err == nil {
+			connection.Close()
+		}
+	}))
+	defer proxyServer.Close()
+	working := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		connection, _, err := w.(http.Hijacker).Hijack()
+		if err == nil {
+			defer connection.Close()
+			_, _ = io.WriteString(connection, "HTTP/1.1 200 Connection Established\r\n\r\n")
+		}
+	}))
+	defer working.Close()
+	var apiCalls atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if apiCalls.Add(1) == 1 {
+			fmt.Fprint(w, proxyServer.Listener.Addr().String())
+			return
+		}
+		fmt.Fprint(w, working.Listener.Addr().String())
+	}))
+	defer api.Close()
+	pool, err := newProxyPool("", api.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := defaults()
+	base.HTTPHost = "127.0.0.1"
+	base.proxyPool = pool
+
+	cfg, _ := base.withProxy(context.Background())
+	// 先触发一次不明确失败，写入退避缓存。
+	if _, err := cfg.recoverProxyForFailure(context.Background(), true, false); err == nil {
+		t.Fatal("预期返回不明确错误")
+	}
+	if apiCalls.Load() != 1 || healthConnects.Load() != 2 {
+		t.Fatalf("apiCalls=%d healthConnects=%d，预期 1 和 2", apiCalls.Load(), healthConnects.Load())
+	}
+	// 非认证失败在退避窗口内不应重新复查。
+	if _, err := cfg.recoverProxyForFailure(context.Background(), true, false); err == nil {
+		t.Fatal("预期命中退避缓存")
+	}
+	if healthConnects.Load() != 2 {
+		t.Fatalf("非认证失败不应绕过退避缓存，healthConnects=%d", healthConnects.Load())
+	}
+	// 显式认证失败 435 应绕过不明确退避并立刻完成更换。
+	returnAuthFail.Store(true)
+	replaced, err := cfg.recoverProxyForFailure(context.Background(), false, true)
+	if err != nil || !replaced {
+		t.Fatalf("预期显式 435 触发更换，实际 replaced=%v err=%v", replaced, err)
+	}
+	if apiCalls.Load() != 2 {
+		t.Fatalf("API 调用次数 = %d，预期 2", apiCalls.Load())
+	}
+}
+
+func TestUnverifiedProxyBackoffPreventsRepeatedHealthChecks(t *testing.T) {
+	var connects atomic.Int32
+	proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		connects.Add(1)
+		w.WriteHeader(providerProxyAuthFailed436)
+	}))
+	defer proxyServer.Close()
+	var apiCalls atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiCalls.Add(1)
+		fmt.Fprint(w, proxyServer.Listener.Addr().String())
+	}))
+	defer api.Close()
+	pool, err := newProxyPool("", api.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := defaults()
+	base.HTTPHost = "127.0.0.1"
+	base.proxyPool = pool
+
+	// 第 1 代失败后更换为未验证的第 2 代。
+	cfg1, _ := base.withProxy(context.Background())
+	if _, err := cfg1.recoverProxyForFailure(context.Background(), false, true); err != nil {
+		t.Fatalf("首次更换失败: %v", err)
+	}
+	connectsAfterFirst := connects.Load()
+	// 第 2 代未验证且返回 436，首次失败会写入不可绕过的退避缓存。
+	cfg2, _ := base.withProxy(context.Background())
+	if _, err := cfg2.recoverProxyForFailure(context.Background(), false, true); err == nil {
+		t.Fatal("预期未验证代理阻止继续提取")
+	}
+	connectsAfterUnverified := connects.Load()
+	if connectsAfterUnverified != connectsAfterFirst+2 {
+		t.Fatalf("预期对未验证代理执行 2 次复查，实际增加 %d 次", connectsAfterUnverified-connectsAfterFirst)
+	}
+	// 退避窗口内再次遇到 436 也不应重复排队复查。
+	for i := 0; i < 5; i++ {
+		cfg, _ := base.withProxy(context.Background())
+		if _, err := cfg.recoverProxyForFailure(context.Background(), false, true); err == nil {
+			t.Fatal("预期退避窗口内直接返回错误")
+		}
+	}
+	if connects.Load() != connectsAfterUnverified {
+		t.Fatalf("未验证退避期间触发了额外复查: %d -> %d", connectsAfterUnverified, connects.Load())
+	}
+	if apiCalls.Load() != 2 {
+		t.Fatalf("API 调用次数 = %d，预期 2", apiCalls.Load())
+	}
+}

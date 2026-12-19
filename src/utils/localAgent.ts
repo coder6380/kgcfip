@@ -25,6 +25,7 @@ export interface AgentStatus {
     version?: string;
     agentId?: string;
     running: boolean;
+    paused?: boolean;
     task: { taskId: string; done: number; total: number; startedAt: number } | null;
 }
 
@@ -47,6 +48,7 @@ export interface AgentProgress {
     ok: boolean;
     taskId: string | null;
     running: boolean;
+    paused?: boolean;
     done: number;
     total: number;
     since: number;
@@ -139,6 +141,32 @@ export async function fetchAgentProgress(
     const res = await agentFetch(baseUrl, `/progress?since=${since}`, { method: 'GET' }, 6000);
     if (!res.ok) throw new Error(`读取进度失败（HTTP ${res.status}）`);
     return (await res.json()) as AgentProgress;
+}
+
+export type AgentControlResult = 'ok' | 'unsupported' | 'failed';
+
+export async function pauseAgentScan(baseUrl: string): Promise<AgentControlResult> {
+    try {
+        const res = await agentFetch(baseUrl, '/pause', { method: 'POST' }, 3000);
+        if (res.status === 404) return 'unsupported';
+        if (!res.ok) return 'failed';
+        const data = await res.json().catch(() => ({})) as { ok?: boolean };
+        return data.ok ? 'ok' : 'failed';
+    } catch {
+        return 'failed';
+    }
+}
+
+export async function resumeAgentScan(baseUrl: string): Promise<AgentControlResult> {
+    try {
+        const res = await agentFetch(baseUrl, '/resume', { method: 'POST' }, 3000);
+        if (res.status === 404) return 'unsupported';
+        if (!res.ok) return 'failed';
+        const data = await res.json().catch(() => ({})) as { ok?: boolean };
+        return data.ok ? 'ok' : 'failed';
+    } catch {
+        return 'failed';
+    }
 }
 
 export async function stopAgentScan(baseUrl: string): Promise<void> {

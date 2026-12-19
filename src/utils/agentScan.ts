@@ -1,8 +1,15 @@
 import { fetchAgentProgress, requestAgentStop, startAgentScan, stopAgentScan, type AgentResult } from './localAgent.ts';
 
+export class AgentTaskReplacedError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = 'AgentTaskReplacedError';
+    }
+}
+
 export async function inspectExistingAgentTask(baseUrl: string, taskId: string) {
     const progress = await fetchAgentProgress(baseUrl, 0);
-    if (progress.taskId !== taskId) throw new Error('Agent 任务已变更，请重新检测服务');
+    if (progress.taskId !== taskId) throw new AgentTaskReplacedError('Agent 任务已变更，请重新检测服务');
     return progress;
 }
 
@@ -21,6 +28,8 @@ interface AgentScanOptions {
     latencyLimit: number;
     source: string;
     shouldStop: () => boolean;
+    shouldPause?: () => boolean;
+    waitIfPaused?: () => Promise<void>;
     onProgress: (result: AgentResult) => void;
     resumeBatch?: { taskId: string; since: number };
     onBatchPrepared?: (targets: AgentTarget[]) => void;
@@ -33,13 +42,17 @@ interface AgentScanOptions {
 
 /** Scan a finite or lazy target source without materializing an entire CIDR. */
 export async function scanWithAgent(options: AgentScanOptions): Promise<void> {
-    const { baseUrl, nextTarget, threads, latencyLimit, source, shouldStop, onProgress } = options;
+    const { baseUrl, nextTarget, threads, latencyLimit, source, shouldStop, shouldPause, waitIfPaused, onProgress } = options;
     const batchSize = options.batchSize ?? 256;
     const pollIntervalMs = options.pollIntervalMs ?? 400;
     if (!Number.isInteger(batchSize) || batchSize < 1) throw new Error('无效的扫描批次大小');
 
     let resumeBatch = options.resumeBatch;
     while (!shouldStop()) {
+        if (!resumeBatch && shouldPause?.() && !shouldStop()) {
+            await waitIfPaused?.();
+            if (shouldStop()) return;
+        }
         const targets: AgentTarget[] = [];
         const currentBatchSize = options.segmentRemaining ? Math.min(batchSize, options.segmentRemaining()) : batchSize;
         while (!resumeBatch && targets.length < currentBatchSize && !shouldStop()) {
@@ -70,7 +83,7 @@ export async function scanWithAgent(options: AgentScanOptions): Promise<void> {
                 const progress = await fetchAgentProgress(baseUrl, since);
                 if (progress.taskId !== taskId) {
                     ownsTask = false;
-                    throw new Error('Agent 任务已被其他操作替换');
+                    throw new AgentTaskReplacedError('Agent 任务已被其他操作替换');
                 }
                 for (const result of progress.results) {
                     if (shouldStop()) break;
@@ -80,7 +93,9 @@ export async function scanWithAgent(options: AgentScanOptions): Promise<void> {
                 }
                 running = progress.running;
                 if (!running) { options.onBatchFinished?.(); break; }
-                if (progress.done !== lastDone) {
+                if (shouldPause?.() || progress.paused) {
+                    lastProgressAt = Date.now();
+                } else if (progress.done !== lastDone) {
                     lastDone = progress.done;
                     lastProgressAt = Date.now();
                 } else if (Date.now() - lastProgressAt > 60000) {

@@ -14,12 +14,27 @@ import (
 
 type State struct {
 	sync.Mutex
+	cond                  *sync.Cond
 	Running               bool
+	Paused                bool
 	TaskID                string
 	Stop                  bool
 	Results               []Result
 	Done, Total           int
 	StartedAt, FinishedAt int64
+}
+
+func (st *State) ensureCondLocked() *sync.Cond {
+	if st.cond == nil {
+		st.cond = sync.NewCond(&st.Mutex)
+	}
+	return st.cond
+}
+
+func (st *State) signalLocked() {
+	if st.cond != nil {
+		st.cond.Broadcast()
+	}
 }
 type Server struct {
 	cfg   Config
@@ -73,8 +88,10 @@ func (s *Server) start(p Payload) (scanResponse, int) {
 	if _, err := rand.Read(b); err != nil {
 		return scanResponse{Error: "无法生成任务 ID"}, 500
 	}
+	st.ensureCondLocked()
 	st.TaskID = strconv.FormatInt(time.Now().UnixMilli(), 36) + hex.EncodeToString(b)
 	st.Running = true
+	st.Paused = false
 	st.Stop = false
 	st.Results = []Result{}
 	st.Done = 0
@@ -102,6 +119,9 @@ func (s *Server) run(targets []Target, c Config) {
 			defer wg.Done()
 			for {
 				s.state.Lock()
+				for s.state.Paused && !s.state.Stop && next < len(targets) {
+					s.state.ensureCondLocked().Wait()
+				}
 				if s.state.Stop || next >= len(targets) {
 					s.state.Unlock()
 					return
@@ -132,7 +152,9 @@ func (s *Server) run(targets []Target, c Config) {
 	wg.Wait()
 	s.state.Lock()
 	s.state.Running = false
+	s.state.Paused = false
 	s.state.FinishedAt = time.Now().UnixMilli()
+	s.state.signalLocked()
 	done, total, stopped := s.state.Done, s.state.Total, s.state.Stop
 	s.state.Unlock()
 	status := "批次完成"

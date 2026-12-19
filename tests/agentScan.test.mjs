@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { scanWithAgent, inspectExistingAgentTask, stopExistingAgentTask } from '../src/utils/agentScan.ts';
+import { AgentTaskReplacedError, scanWithAgent, inspectExistingAgentTask, stopExistingAgentTask } from '../src/utils/agentScan.ts';
+import { pauseAgentScan, resumeAgentScan } from '../src/utils/localAgent.ts';
 import { createRandomIpv4CandidatePool } from '../src/utils/scanner.ts';
 
 function target(i) { return { host: `192.0.2.${i}`, ip: `192.0.2.${i}`, port: 443 }; }
@@ -245,4 +246,84 @@ test('Agent ends when a finite target list is exhausted without enough matches',
     });
     assert.equal(batches, 3);
     assert.equal(processed, 7);
+});
+
+test('Agent scan pauses before dispatching the next batch and resumes cleanly', async t => {
+    let scanCalls = 0;
+    let paused = false;
+    let resumeWaiter;
+    let current = null;
+    t.mock.method(globalThis, 'fetch', async (url, init = {}) => {
+        const path = new URL(url).pathname;
+        if (path === '/scan') {
+            scanCalls++;
+            const payload = JSON.parse(init.body);
+            current = { taskId: `t${scanCalls}`, results: payload.targets.map(v => makeResult(v, true)) };
+            return Response.json({ ok: true, taskId: current.taskId, total: payload.targets.length });
+        }
+        if (path === '/progress') {
+            return Response.json({ ok: true, ...current, running: false, paused, done: current.results.length, count: current.results.length });
+        }
+        assert.fail(`unexpected request ${url}`);
+    });
+    let index = 0;
+    const processed = [];
+    const promise = scanWithAgent({
+        baseUrl: 'http://127.0.0.1:23456',
+        nextTarget: () => index < 2 ? target(index++) : undefined,
+        threads: 1, latencyLimit: 500, source: 'cf', batchSize: 1, pollIntervalMs: 1,
+        shouldStop: () => false,
+        shouldPause: () => paused,
+        waitIfPaused: () => new Promise(resolve => { resumeWaiter = resolve; }),
+        onProgress: r => {
+            processed.push(r.ip);
+            if (processed.length === 1) paused = true;
+        },
+    });
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.equal(scanCalls, 1);
+    assert.deepEqual(processed, ['192.0.2.0']);
+    assert.ok(resumeWaiter);
+    paused = false;
+    resumeWaiter();
+    await promise;
+    assert.equal(scanCalls, 2);
+    assert.deepEqual(processed, ['192.0.2.0', '192.0.2.1']);
+});
+
+test('Agent scan throws AgentTaskReplacedError when Agent loses the task', async t => {
+    t.mock.method(globalThis, 'fetch', async url => {
+        const path = new URL(url).pathname;
+        if (path === '/progress') {
+            return Response.json({ ok: true, taskId: null, running: false, done: 0, total: 0, count: 0, results: [] });
+        }
+        assert.fail(`unexpected request ${url}`);
+    });
+    await assert.rejects(
+        scanWithAgent({
+            baseUrl: 'http://127.0.0.1:23456',
+            resumeBatch: { taskId: 'lost-task', since: 0 },
+            nextTarget: () => undefined,
+            threads: 1, latencyLimit: 500, source: 'cf',
+            shouldStop: () => false, onProgress: () => {}, pollIntervalMs: 1,
+        }),
+        error => error instanceof AgentTaskReplacedError,
+    );
+});
+
+test('pause and resume helpers distinguish ok, unsupported 404, and network failures', async t => {
+    let mode = 'ok';
+    t.mock.method(globalThis, 'fetch', async () => {
+        if (mode === '404') return new Response('', { status: 404 });
+        if (mode === 'throw') throw new TypeError('offline');
+        return Response.json({ ok: true, paused: true, resumed: true });
+    });
+    assert.equal(await pauseAgentScan('http://127.0.0.1:23456'), 'ok');
+    assert.equal(await resumeAgentScan('http://127.0.0.1:23456'), 'ok');
+    mode = '404';
+    assert.equal(await pauseAgentScan('http://127.0.0.1:23456'), 'unsupported');
+    assert.equal(await resumeAgentScan('http://127.0.0.1:23456'), 'unsupported');
+    mode = 'throw';
+    assert.equal(await pauseAgentScan('http://127.0.0.1:23456'), 'failed');
+    assert.equal(await resumeAgentScan('http://127.0.0.1:23456'), 'failed');
 });

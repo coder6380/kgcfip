@@ -25,21 +25,42 @@ type proxyEndpoint struct {
 	url        *url.URL
 	generation uint64
 }
-type proxyPool struct {
-	mu           sync.Mutex
-	healthMu     sync.Mutex
-	address, api string
-	entries      []proxyEndpoint
-	generation   uint64
-	unverified   uint64
-	next         int
-	nextRefresh  time.Time
-	healthy      map[string]time.Time
-	apiCalls     int
-	notices      logLimiter
+type proxyBackoffEntry struct {
+	until      time.Time
+	err        error
+	authBypass bool
 }
 
-const proxyRefreshCooldown = 30 * time.Second
+type proxyRecoveryFlight struct {
+	done        chan struct{}
+	cancel      context.CancelFunc
+	waiters     int
+	replaced    bool
+	replacement proxyEndpoint
+	err         error
+}
+
+type proxyPool struct {
+	mu            sync.Mutex
+	healthMu      sync.Mutex
+	address, api  string
+	entries       []proxyEndpoint
+	generation    uint64
+	unverified    uint64
+	next          int
+	nextRefresh   time.Time
+	healthy       map[string]time.Time
+	healthBackoff map[string]proxyBackoffEntry
+	inflight      map[string]*proxyRecoveryFlight
+	apiCalls      int
+	notices       logLimiter
+}
+
+const (
+	proxyRefreshCooldown  = 30 * time.Second
+	proxyHealthCacheTTL   = 5 * time.Second
+	proxyHealthBackoffTTL = 5 * time.Second
+)
 
 // 该代理服务商使用 435 和 436 表示代理认证失败；407 为标准代理认证错误。
 const (
@@ -288,8 +309,9 @@ func (config Config) dial(parent context.Context, address string, timeout time.D
 	if !errors.As(err, &unavailable) && !errors.As(err, &tunnelError) {
 		return connection, err
 	}
-	useHealthyCache := errors.As(err, &tunnelError) && !proxyAuthenticationFailed(tunnelError.status)
-	replaced, recoveryErr := config.recoverProxy(parent, useHealthyCache)
+	explicitAuthFailure := errors.As(err, &tunnelError) && proxyAuthenticationFailed(tunnelError.status)
+	useHealthyCache := errors.As(err, &tunnelError) && !explicitAuthFailure
+	replaced, recoveryErr := config.recoverProxyForFailure(parent, useHealthyCache, explicitAuthFailure)
 	if recoveryErr != nil {
 		return nil, &proxyRecoveryError{cause: recoveryErr}
 	}
@@ -299,22 +321,140 @@ func (config Config) dial(parent context.Context, address string, timeout time.D
 	return config.dialOnce(parent, address, timeout)
 }
 
+func proxyEndpointKey(endpoint proxyEndpoint) string {
+	return fmt.Sprintf("%d:%s", endpoint.generation, endpoint.url.String())
+}
+
 // recoverProxy 在更换代理之前复查原因不明的连接失败。
 func (config Config) recoverProxy(parent context.Context, useHealthyCache bool) (bool, error) {
+	return config.recoverProxyForFailure(parent, useHealthyCache, false)
+}
+
+// recoverProxyForFailure 合并同一代理的并发复查并缓存失败退避结果，避免多个协程串行排队卡住。
+func (config Config) recoverProxyForFailure(parent context.Context, useHealthyCache, explicitAuthFailure bool) (bool, error) {
 	if config.proxyPool == nil || config.proxy == nil || parent.Err() != nil {
 		return false, parent.Err()
 	}
 	pool := config.proxyPool
+	endpoint := *config.proxy
+	if !pool.proxyIsCurrent(endpoint) {
+		return config.replaceEndpoint(parent, endpoint)
+	}
+	key := proxyEndpointKey(endpoint)
+	pool.healthMu.Lock()
+	if flight := pool.inflight[key]; flight != nil {
+		flight.waiters++
+		pool.healthMu.Unlock()
+		return config.waitRecoveryFlight(parent, pool, key, flight)
+	}
+	now := time.Now()
+	if useHealthyCache && now.Before(pool.healthy[key]) {
+		pool.healthMu.Unlock()
+		return false, nil
+	}
+	if backoff, ok := pool.healthBackoff[key]; ok && now.Before(backoff.until) {
+		if !explicitAuthFailure || !backoff.authBypass {
+			pool.healthMu.Unlock()
+			return false, backoff.err
+		}
+	}
+	flight := pool.startRecoveryFlight(config, endpoint, key)
+	pool.healthMu.Unlock()
+	return config.waitRecoveryFlight(parent, pool, key, flight)
+}
+
+// startRecoveryFlight 为指定代理启动单个复查任务，调用方必须持有 pool.healthMu。
+func (pool *proxyPool) startRecoveryFlight(config Config, endpoint proxyEndpoint, key string) *proxyRecoveryFlight {
+	flightCtx, cancel := context.WithCancel(context.Background())
+	flight := &proxyRecoveryFlight{
+		done:    make(chan struct{}),
+		cancel:  cancel,
+		waiters: 1,
+	}
+	if pool.inflight == nil {
+		pool.inflight = make(map[string]*proxyRecoveryFlight)
+	}
+	pool.inflight[key] = flight
+	checkConfig := config
+	endpointCopy := endpoint
+	checkConfig.proxy = &endpointCopy
+	go func() {
+		defer cancel()
+		replaced, replacement, err := pool.runRecoveryCheck(flightCtx, checkConfig, endpointCopy, key)
+		flight.replaced = replaced
+		flight.replacement = replacement
+		flight.err = err
+		pool.healthMu.Lock()
+		if pool.inflight[key] == flight {
+			delete(pool.inflight, key)
+		}
+		if replaced {
+			delete(pool.healthy, key)
+			delete(pool.healthBackoff, key)
+		}
+		close(flight.done)
+		pool.healthMu.Unlock()
+	}()
+	return flight
+}
+
+// waitRecoveryFlight 等待共享的复查结果；最后一个等待者取消时会中止底层复查。
+func (config Config) waitRecoveryFlight(parent context.Context, pool *proxyPool, key string, flight *proxyRecoveryFlight) (bool, error) {
+	select {
+	case <-flight.done:
+		if flight.replaced {
+			*config.proxy = flight.replacement
+			return true, nil
+		}
+		return false, flight.err
+	case <-parent.Done():
+		pool.healthMu.Lock()
+		flight.waiters--
+		if flight.waiters == 0 && pool.inflight[key] == flight {
+			delete(pool.inflight, key)
+			flight.cancel()
+		}
+		pool.healthMu.Unlock()
+		return false, parent.Err()
+	}
+}
+
+func (config Config) replaceEndpoint(parent context.Context, endpoint proxyEndpoint) (bool, error) {
+	replacement, refreshErr := config.proxyPool.replaceFailed(parent, endpoint)
+	if refreshErr != nil {
+		return false, refreshErr
+	}
+	*config.proxy = replacement
+	return true, nil
+}
+
+func (pool *proxyPool) setHealthy(key string, until time.Time) {
 	pool.healthMu.Lock()
 	defer pool.healthMu.Unlock()
-	if pool.proxyIsCurrent(*config.proxy) {
-		key := fmt.Sprintf("%d:%s", config.proxy.generation, config.proxy.url.String())
-		if pool.healthy == nil {
-			pool.healthy = make(map[string]time.Time)
-		}
-		if useHealthyCache && time.Now().Before(pool.healthy[key]) {
-			return false, nil
-		}
+	if pool.healthy == nil {
+		pool.healthy = make(map[string]time.Time)
+	}
+	pool.healthy[key] = until
+	delete(pool.healthBackoff, key)
+}
+
+func (pool *proxyPool) setHealthBackoff(key string, err error, authBypass bool) {
+	pool.healthMu.Lock()
+	defer pool.healthMu.Unlock()
+	if pool.healthBackoff == nil {
+		pool.healthBackoff = make(map[string]proxyBackoffEntry)
+	}
+	pool.healthBackoff[key] = proxyBackoffEntry{
+		until:      time.Now().Add(proxyHealthBackoffTTL),
+		err:        err,
+		authBypass: authBypass,
+	}
+}
+
+// runRecoveryCheck 执行两次代理复查，并在确认失效后调用 replaceFailed。
+// 调用期间不得持有 pool.healthMu，避免阻塞其他代理和缓存读取。
+func (pool *proxyPool) runRecoveryCheck(ctx context.Context, config Config, endpoint proxyEndpoint, key string) (bool, proxyEndpoint, error) {
+	if pool.proxyIsCurrent(endpoint) {
 		confirmedFailures := 0
 		failureReason := ""
 		for attempt := 0; attempt < 2; attempt++ {
@@ -322,18 +462,18 @@ func (config Config) recoverProxy(parent context.Context, useHealthyCache bool) 
 				timer := time.NewTimer(500 * time.Millisecond)
 				select {
 				case <-timer.C:
-				case <-parent.Done():
+				case <-ctx.Done():
 					timer.Stop()
-					return false, parent.Err()
+					return false, proxyEndpoint{}, ctx.Err()
 				}
 			}
-			if healthErr := config.proxyHealthCheck(parent, 8*time.Second); healthErr == nil {
-				debugf(config, "代理复查成功 | 代理 %s | 尝试 %d", config.proxy.url.Host, attempt+1)
-				pool.healthy[key] = time.Now().Add(5 * time.Second)
+			if healthErr := config.proxyHealthCheck(ctx, 8*time.Second); healthErr == nil {
+				debugf(config, "代理复查成功 | 代理 %s | 尝试 %d", endpoint.url.Host, attempt+1)
+				pool.setHealthy(key, time.Now().Add(proxyHealthCacheTTL))
 				config.markProxyHealthy()
-				return false, nil
+				return false, proxyEndpoint{}, nil
 			} else {
-				debugf(config, "代理复查失败 | 代理 %s | 尝试 %d | 错误 %v", config.proxy.url.Host, attempt+1, healthErr)
+				debugf(config, "代理复查失败 | 代理 %s | 尝试 %d | 错误 %v", endpoint.url.Host, attempt+1, healthErr)
 				var responseErr *proxyTunnelError
 				var connectionErr *proxyUnavailableError
 				// Windows 使用 10061 表示连接被拒绝。
@@ -347,22 +487,29 @@ func (config Config) recoverProxy(parent context.Context, useHealthyCache bool) 
 					}
 				}
 			}
-			if parent.Err() != nil {
-				return false, parent.Err()
+			if ctx.Err() != nil {
+				return false, proxyEndpoint{}, ctx.Err()
 			}
 		}
 		if confirmedFailures != 2 {
+			err := errors.New("代理状态无法确认，未提取新代理")
+			pool.setHealthBackoff(key, err, true)
 			pool.notices.warn("health-uncertain", "代理复查超时或返回不明错误，暂不提取新代理，请检查代理服务和网络")
-			return false, errors.New("代理状态无法确认，未提取新代理")
+			return false, proxyEndpoint{}, err
 		}
-		pool.notices.warn("health-failure", fmt.Sprintf("代理连续两次复查失败，准备更换 | 代理 %s | 原因：%s", config.proxy.url.Host, failureReason))
+		pool.notices.warn("health-failure", fmt.Sprintf("代理连续两次复查失败，准备更换 | 代理 %s | 原因：%s", endpoint.url.Host, failureReason))
 	}
-	replacement, refreshErr := config.proxyPool.replaceFailed(parent, *config.proxy)
+	if ctx.Err() != nil {
+		return false, proxyEndpoint{}, ctx.Err()
+	}
+	replacement, refreshErr := pool.replaceFailed(ctx, endpoint)
 	if refreshErr != nil {
-		return false, refreshErr
+		if ctx.Err() == nil {
+			pool.setHealthBackoff(key, refreshErr, false)
+		}
+		return false, proxyEndpoint{}, refreshErr
 	}
-	*config.proxy = replacement
-	return true, nil
+	return true, replacement, nil
 }
 
 func proxyAuthenticationFailed(status int) bool {
@@ -373,11 +520,16 @@ func (config Config) markProxyHealthy() {
 	if config.proxyPool == nil || config.proxy == nil {
 		return
 	}
-	config.proxyPool.mu.Lock()
-	defer config.proxyPool.mu.Unlock()
-	if config.proxyPool.unverified == config.proxy.generation {
-		config.proxyPool.unverified = 0
+	pool := config.proxyPool
+	endpoint := *config.proxy
+	pool.mu.Lock()
+	if pool.unverified == endpoint.generation {
+		pool.unverified = 0
 	}
+	pool.mu.Unlock()
+	pool.healthMu.Lock()
+	delete(pool.healthBackoff, proxyEndpointKey(endpoint))
+	pool.healthMu.Unlock()
 }
 
 func (pool *proxyPool) proxyIsCurrent(endpoint proxyEndpoint) bool {

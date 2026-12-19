@@ -273,3 +273,179 @@ func TestConcurrentScanAndStop(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 }
+
+func TestScanPauseResumeAndStopWhilePaused(t *testing.T) {
+	firstStarted := make(chan struct{}, 1)
+	secondStarted := make(chan struct{}, 1)
+	releaseFirst := make(chan struct{})
+	var requests int
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if handleTestWebSocket(w, r) {
+			return
+		}
+		requests++
+		if requests == 1 {
+			select {
+			case firstStarted <- struct{}{}:
+			default:
+			}
+			<-releaseFirst
+		} else {
+			select {
+			case secondStarted <- struct{}{}:
+			default:
+			}
+		}
+		fmt.Fprint(w, testTraceResponse)
+	}))
+	defer upstream.Close()
+	host, port, err := net.SplitHostPort(upstream.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{cfg: trustedTestConfig(upstream)}
+	body := fmt.Sprintf(`{"targets":[{"ip":%q,"host":"first","port":%s},{"ip":%q,"host":"second","port":%s}],"threads":1}`, host, port, host, port)
+	post := func(path, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRecorder()
+		s.ServeHTTP(r, httptest.NewRequest("POST", path, strings.NewReader(body)))
+		return r
+	}
+	get := func(path string) *httptest.ResponseRecorder {
+		r := httptest.NewRecorder()
+		s.ServeHTTP(r, httptest.NewRequest("GET", path, nil))
+		return r
+	}
+	if r := post("/scan", body); r.Code != 200 {
+		t.Fatal(r.Body.String())
+	}
+	select {
+	case <-firstStarted:
+	case <-time.After(3 * time.Second):
+		close(releaseFirst)
+		t.Fatal("第一个目标未启动")
+	}
+	if r := post("/pause", ""); r.Code != 200 || !strings.Contains(r.Body.String(), `"paused":true`) {
+		close(releaseFirst)
+		t.Fatalf("暂停响应异常: %d %s", r.Code, r.Body.String())
+	}
+	if r := get("/status"); !strings.Contains(r.Body.String(), `"paused":true`) {
+		close(releaseFirst)
+		t.Fatalf("/status 未返回 paused:true: %s", r.Body.String())
+	}
+	if r := get("/progress?since=0"); !strings.Contains(r.Body.String(), `"paused":true`) {
+		close(releaseFirst)
+		t.Fatalf("/progress 未返回 paused:true: %s", r.Body.String())
+	}
+	close(releaseFirst)
+	// 等待第一个目标完成，确认第二个目标在暂停期间不会启动。
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		s.state.Lock()
+		done := s.state.Done
+		s.state.Unlock()
+		if done >= 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("第一个目标未完成")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	select {
+	case <-secondStarted:
+		t.Fatal("暂停期间启动了第二个目标")
+	case <-time.After(150 * time.Millisecond):
+	}
+	if r := post("/resume", ""); r.Code != 200 || !strings.Contains(r.Body.String(), `"resumed":true`) {
+		t.Fatalf("继续响应异常: %d %s", r.Code, r.Body.String())
+	}
+	select {
+	case <-secondStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("继续后第二个目标未启动")
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for {
+		s.state.Lock()
+		running, paused, done := s.state.Running, s.state.Paused, s.state.Done
+		s.state.Unlock()
+		if !running {
+			if paused || done != 2 {
+				t.Fatalf("结束后状态异常: paused=%v done=%d", paused, done)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("扫描未完成")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// 验证暂停状态下停止任务能立即唤醒并结束。
+	firstStarted2 := make(chan struct{}, 1)
+	releaseFirst2 := make(chan struct{})
+	s2 := &Server{cfg: trustedTestConfig(upstream)}
+	upstream.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if handleTestWebSocket(w, r) {
+			return
+		}
+		select {
+		case firstStarted2 <- struct{}{}:
+		default:
+		}
+		<-releaseFirst2
+		fmt.Fprint(w, testTraceResponse)
+	})
+	rec := httptest.NewRecorder()
+	s2.ServeHTTP(rec, httptest.NewRequest("POST", "/scan", strings.NewReader(body)))
+	if rec.Code != 200 {
+		t.Fatal(rec.Body.String())
+	}
+	select {
+	case <-firstStarted2:
+	case <-time.After(3 * time.Second):
+		close(releaseFirst2)
+		t.Fatal("第二轮第一个目标未启动")
+	}
+	rec = httptest.NewRecorder()
+	s2.ServeHTTP(rec, httptest.NewRequest("POST", "/pause", nil))
+	if !strings.Contains(rec.Body.String(), `"paused":true`) {
+		close(releaseFirst2)
+		t.Fatalf("第二轮暂停失败: %s", rec.Body.String())
+	}
+	close(releaseFirst2)
+	deadline = time.Now().Add(3 * time.Second)
+	for {
+		s2.state.Lock()
+		done := s2.state.Done
+		s2.state.Unlock()
+		if done >= 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("第二轮第一个目标未完成")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	rec = httptest.NewRecorder()
+	s2.ServeHTTP(rec, httptest.NewRequest("POST", "/stop", nil))
+	if !strings.Contains(rec.Body.String(), `"stopped":true`) {
+		t.Fatalf("暂停期间停止失败: %s", rec.Body.String())
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for {
+		s2.state.Lock()
+		running, paused, done := s2.state.Running, s2.state.Paused, s2.state.Done
+		s2.state.Unlock()
+		if !running {
+			if paused || done != 1 {
+				t.Fatalf("暂停后停止状态异常: paused=%v done=%d", paused, done)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("暂停状态下停止未能结束")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
