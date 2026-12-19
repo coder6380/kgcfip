@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -119,7 +120,11 @@ func TestExpiredProxyRefreshesOnceAcrossConcurrentScans(t *testing.T) {
 }
 
 func TestTargetFailureDoesNotRefreshProxy(t *testing.T) {
-	healthServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "h=127.0.0.1\nip=192.0.2.1\ncolo=HKG\n") }))
+	healthServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 模拟代理复查较慢，但代理本身仍然可用。
+		time.Sleep(3200 * time.Millisecond)
+		fmt.Fprint(w, "h=127.0.0.1\nip=192.0.2.1\ncolo=HKG\n")
+	}))
 	defer healthServer.Close()
 	proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Host != "127.0.0.1:443" {
@@ -202,7 +207,42 @@ func TestProxyErrorTriggersOneRefreshAndCooldown(t *testing.T) {
 	}
 }
 
-func TestProxyClosesWithoutResponseGetsReplaced(t *testing.T) {
+func TestProviderAuthenticationErrorsTriggerOneRefresh(t *testing.T) {
+	for _, status := range []int{providerProxyAuthFailed435, providerProxyAuthFailed436} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(status)
+			}))
+			defer proxyServer.Close()
+			var calls atomic.Int32
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				fmt.Fprint(w, proxyServer.Listener.Addr().String())
+			}))
+			defer api.Close()
+			pool, err := newProxyPool("", api.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			config := defaults()
+			config.proxyPool = pool
+			for i := 0; i < 3; i++ {
+				selected, err := config.withProxy(context.Background())
+				if err == nil {
+					_, err = selected.dial(context.Background(), "192.0.2.1:443", time.Second)
+				}
+				if err == nil {
+					t.Fatal("expected provider authentication failure")
+				}
+			}
+			if got := calls.Load(); got != 2 {
+				t.Fatalf("API called %d times, want 2", got)
+			}
+		})
+	}
+}
+
+func TestProxyClosesWithoutResponseDoesNotSpendQuota(t *testing.T) {
 	expiredProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		connection, _, err := w.(http.Hijacker).Hijack()
 		if err == nil {
@@ -237,13 +277,51 @@ func TestProxyClosesWithoutResponseGetsReplaced(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	connection, err := selected.dial(context.Background(), "192.0.2.1:443", time.Second)
-	if err != nil {
-		t.Fatalf("replacement failed: %v", err)
+	if _, err := selected.dial(context.Background(), "192.0.2.1:443", time.Second); err == nil {
+		t.Fatal("expected indeterminate proxy failure")
 	}
-	connection.Close()
-	if got := requests.Load(); got != 2 {
-		t.Fatalf("API called %d times, want 2", got)
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("API called %d times, want 1", got)
+	}
+}
+
+func TestIndeterminateProxyFailureIsNotRecheckedTwice(t *testing.T) {
+	for _, operation := range []string{"latency", "download"} {
+		t.Run(operation, func(t *testing.T) {
+			var connects atomic.Int32
+			proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				connects.Add(1)
+				connection, _, err := w.(http.Hijacker).Hijack()
+				if err == nil {
+					connection.Close()
+				}
+			}))
+			defer proxyServer.Close()
+			pool, err := newProxyPool(proxyServer.Listener.Addr().String(), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			config := defaults()
+			config.proxyPool = pool
+			selected, err := config.withProxy(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if operation == "latency" {
+				result := measure(Target{IP: "192.0.2.1", Port: 443}, selected)
+				if !result.proxyFailure {
+					t.Fatalf("expected proxy failure: %+v", result)
+				}
+			} else {
+				_, err = measureDownload(context.Background(), measurementRequest{IP: "192.0.2.1", Port: 443, DurationMs: 100}, selected)
+				if err == nil {
+					t.Fatal("expected proxy failure")
+				}
+			}
+			if got := connects.Load(); got != 3 {
+				t.Fatalf("CONNECT 请求次数 = %d，预期 1 次目标连接加 2 次代理复查", got)
+			}
+		})
 	}
 }
 
@@ -292,6 +370,7 @@ func TestExpiredProxy407RetriesCompleteMeasurement(t *testing.T) {
 	}
 	config := trustedTestConfig(upstream)
 	config.HTTPHost = "127.0.0.1"
+	config.LatencyLimit = 0
 	config.proxyPool = pool
 	selected, err := config.withProxy(context.Background())
 	if err != nil {
@@ -299,14 +378,18 @@ func TestExpiredProxy407RetriesCompleteMeasurement(t *testing.T) {
 	}
 	ip, port := testEndpoint(t, upstream)
 	result := measure(Target{IP: ip, Port: port}, selected)
-	if !result.OK {
-		t.Fatalf("measurement failed after replacement: %+v", result)
+	if result.Status != http.StatusOK || result.OK {
+		t.Fatalf("expected a valid trace exceeding the latency limit: %+v", result)
 	}
 	if got := calls.Load(); got != 2 {
 		t.Fatalf("API called %d times, want 2", got)
 	}
 	if pool.unverified != 0 {
-		t.Fatal("successful measurement should verify replacement")
+		t.Fatal("valid trace should verify replacement even when latency is too high")
+	}
+	selected.LatencyLimit = 1000
+	if result := measure(Target{IP: ip, Port: port}, selected); !result.OK {
+		t.Fatalf("measurement failed after replacement: %+v", result)
 	}
 }
 

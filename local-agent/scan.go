@@ -88,7 +88,6 @@ func (s *Server) start(p Payload) (scanResponse, int) {
 func (s *Server) run(targets []Target, c Config) {
 	segments := scanSegments(targets)
 	startedAt := time.Now()
-	infof("扫描批次开始 | 网段：%s | 目标数：%d | 并发数：%d | 超时：%d毫秒", segments, len(targets), c.Threads, c.TimeoutMs)
 	var wg sync.WaitGroup
 	var next int
 	var passed, proxyFailures int
@@ -96,6 +95,7 @@ func (s *Server) run(targets []Target, c Config) {
 	if count > len(targets) {
 		count = len(targets)
 	}
+	infof("扫描批次开始 | 网段：%s | 目标数：%d | 并发数：%d | 超时：%d毫秒", segments, len(targets), count, c.TimeoutMs)
 	for i := 0; i < count; i++ {
 		wg.Add(1)
 		go func() {

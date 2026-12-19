@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"golang.org/x/net/proxy"
@@ -39,6 +40,12 @@ type proxyPool struct {
 }
 
 const proxyRefreshCooldown = 30 * time.Second
+
+// 该代理服务商使用 435 和 436 表示代理认证失败；407 为标准代理认证错误。
+const (
+	providerProxyAuthFailed435 = 435
+	providerProxyAuthFailed436 = 436
+)
 
 func newProxyPool(address, api string) (*proxyPool, error) {
 	if api != "" {
@@ -232,13 +239,27 @@ func (pool *proxyPool) replaceFailed(ctx context.Context, failed proxyEndpoint) 
 	return entry, nil
 }
 
-type proxyUnavailableError struct{ message string }
+type proxyUnavailableError struct {
+	message string
+	cause   error
+}
 
 func (err *proxyUnavailableError) Error() string { return err.message }
+func (err *proxyUnavailableError) Unwrap() error { return err.cause }
 
-type proxyTunnelError struct{ message string }
+type proxyTunnelError struct {
+	message string
+	status  int
+}
 
 func (err *proxyTunnelError) Error() string { return err.message }
+
+type proxyRecoveryError struct{ cause error }
+
+func (err *proxyRecoveryError) Error() string {
+	return "代理检查或更换失败: " + err.cause.Error()
+}
+func (err *proxyRecoveryError) Unwrap() error { return err.cause }
 
 type proxyForwardDialer struct {
 	dialer net.Dialer
@@ -267,9 +288,10 @@ func (config Config) dial(parent context.Context, address string, timeout time.D
 	if !errors.As(err, &unavailable) && !errors.As(err, &tunnelError) {
 		return connection, err
 	}
-	replaced, recoveryErr := config.recoverProxy(parent, timeout, errors.As(err, &tunnelError))
+	useHealthyCache := errors.As(err, &tunnelError) && !proxyAuthenticationFailed(tunnelError.status)
+	replaced, recoveryErr := config.recoverProxy(parent, useHealthyCache)
 	if recoveryErr != nil {
-		return nil, fmt.Errorf("更换代理失败: %w", recoveryErr)
+		return nil, &proxyRecoveryError{cause: recoveryErr}
 	}
 	if !replaced {
 		return nil, err
@@ -278,7 +300,7 @@ func (config Config) dial(parent context.Context, address string, timeout time.D
 }
 
 // recoverProxy 在更换代理之前复查原因不明的连接失败。
-func (config Config) recoverProxy(parent context.Context, timeout time.Duration, useHealthyCache bool) (bool, error) {
+func (config Config) recoverProxy(parent context.Context, useHealthyCache bool) (bool, error) {
 	if config.proxyPool == nil || config.proxy == nil || parent.Err() != nil {
 		return false, parent.Err()
 	}
@@ -293,6 +315,8 @@ func (config Config) recoverProxy(parent context.Context, timeout time.Duration,
 		if useHealthyCache && time.Now().Before(pool.healthy[key]) {
 			return false, nil
 		}
+		confirmedFailures := 0
+		failureReason := ""
 		for attempt := 0; attempt < 2; attempt++ {
 			if attempt > 0 {
 				timer := time.NewTimer(500 * time.Millisecond)
@@ -303,19 +327,35 @@ func (config Config) recoverProxy(parent context.Context, timeout time.Duration,
 					return false, parent.Err()
 				}
 			}
-			if healthErr := config.proxyHealthCheck(parent, timeout); healthErr == nil {
+			if healthErr := config.proxyHealthCheck(parent, 8*time.Second); healthErr == nil {
 				debugf(config, "代理复查成功 | 代理 %s | 尝试 %d", config.proxy.url.Host, attempt+1)
 				pool.healthy[key] = time.Now().Add(5 * time.Second)
 				config.markProxyHealthy()
 				return false, nil
 			} else {
 				debugf(config, "代理复查失败 | 代理 %s | 尝试 %d | 错误 %v", config.proxy.url.Host, attempt+1, healthErr)
+				var responseErr *proxyTunnelError
+				var connectionErr *proxyUnavailableError
+				// Windows 使用 10061 表示连接被拒绝。
+				if errors.As(healthErr, &responseErr) && proxyAuthenticationFailed(responseErr.status) ||
+					errors.As(healthErr, &connectionErr) && (errors.Is(connectionErr, syscall.ECONNREFUSED) || errors.Is(connectionErr, syscall.Errno(10061))) {
+					confirmedFailures++
+					if responseErr != nil && proxyAuthenticationFailed(responseErr.status) {
+						failureReason = fmt.Sprintf("认证失败 HTTP %d", responseErr.status)
+					} else {
+						failureReason = "连接被拒绝"
+					}
+				}
 			}
 			if parent.Err() != nil {
 				return false, parent.Err()
 			}
 		}
-		pool.notices.warn("health-failure", fmt.Sprintf("代理连续两次复查失败，准备更换 | 代理 %s", config.proxy.url.Host))
+		if confirmedFailures != 2 {
+			pool.notices.warn("health-uncertain", "代理复查超时或返回不明错误，暂不提取新代理，请检查代理服务和网络")
+			return false, errors.New("代理状态无法确认，未提取新代理")
+		}
+		pool.notices.warn("health-failure", fmt.Sprintf("代理连续两次复查失败，准备更换 | 代理 %s | 原因：%s", config.proxy.url.Host, failureReason))
 	}
 	replacement, refreshErr := config.proxyPool.replaceFailed(parent, *config.proxy)
 	if refreshErr != nil {
@@ -323,6 +363,10 @@ func (config Config) recoverProxy(parent context.Context, timeout time.Duration,
 	}
 	*config.proxy = replacement
 	return true, nil
+}
+
+func proxyAuthenticationFailed(status int) bool {
+	return status == http.StatusProxyAuthRequired || status == providerProxyAuthFailed435 || status == providerProxyAuthFailed436
 }
 
 func (config Config) markProxyHealthy() {
@@ -349,9 +393,6 @@ func (pool *proxyPool) proxyIsCurrent(endpoint proxyEndpoint) bool {
 
 // proxyHealthCheck 通过已知服务复查代理，避免单个目标失败时误提取新代理。
 func (config Config) proxyHealthCheck(parent context.Context, timeout time.Duration) error {
-	if timeout > 3*time.Second {
-		timeout = 3 * time.Second
-	}
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	address := net.JoinHostPort(config.HTTPHost, "443")
@@ -434,7 +475,7 @@ func (config Config) dialOnce(parent context.Context, address string, timeout ti
 		connection, err := contextDialer.DialContext(ctx, "tcp", address)
 		if err != nil {
 			if forward.failed && parent.Err() == nil {
-				return nil, &proxyUnavailableError{message: "SOCKS5 代理连接失败"}
+				return nil, &proxyUnavailableError{message: "SOCKS5 代理连接失败", cause: err}
 			}
 			return nil, &proxyTunnelError{message: "SOCKS5 代理连接失败"}
 		}
@@ -442,7 +483,7 @@ func (config Config) dialOnce(parent context.Context, address string, timeout ti
 	}
 	connection, err := (&net.Dialer{}).DialContext(ctx, "tcp", proxyURL.Host)
 	if err != nil {
-		return nil, &proxyUnavailableError{message: "代理连接失败"}
+		return nil, &proxyUnavailableError{message: "代理连接失败", cause: err}
 	}
 	done := make(chan struct{})
 	exited := make(chan struct{})
@@ -463,7 +504,7 @@ func (config Config) dialOnce(parent context.Context, address string, timeout ti
 		tlsConn := tls.Client(connection, &tls.Config{ServerName: proxyURL.Hostname(), MinVersion: tls.VersionTLS12})
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			connection.Close()
-			return nil, &proxyUnavailableError{message: "代理 TLS 连接失败"}
+			return nil, &proxyUnavailableError{message: "代理 TLS 连接失败", cause: err}
 		}
 		connection = tlsConn
 	}
@@ -484,7 +525,7 @@ func (config Config) dialOnce(parent context.Context, address string, timeout ti
 	}
 	if response.StatusCode != http.StatusOK {
 		connection.Close()
-		return nil, &proxyTunnelError{message: fmt.Sprintf("代理 CONNECT 返回 HTTP %d", response.StatusCode)}
+		return nil, &proxyTunnelError{message: fmt.Sprintf("代理 CONNECT 返回 HTTP %d", response.StatusCode), status: response.StatusCode}
 	}
 	if reader.Buffered() != 0 {
 		connection.Close()

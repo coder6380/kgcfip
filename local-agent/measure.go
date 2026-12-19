@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -21,10 +22,10 @@ func measure(target Target, config Config) Result {
 
 func measureContext(ctx context.Context, target Target, config Config) Result {
 	result := measureAttempt(ctx, target, config)
-	if result.Error == "" || config.proxyPool == nil || config.proxy == nil || ctx.Err() != nil {
+	if result.Error == "" || result.proxyFailure || config.proxyPool == nil || config.proxy == nil || ctx.Err() != nil {
 		return result
 	}
-	replaced, err := config.recoverProxy(ctx, time.Duration(config.TimeoutMs)*time.Millisecond, true)
+	replaced, err := config.recoverProxy(ctx, true)
 	if err != nil {
 		result.Error = fmt.Sprintf("%s；代理检查或更换失败: %v", result.Error, err)
 		result.proxyFailure = true
@@ -45,7 +46,12 @@ func measureAttempt(ctx context.Context, target Target, config Config) Result {
 				result.IP, result.Port, result.TCPSamplesMs, result.TCPMs, result.TLSMs, result.HTTPMs, result.Status, result.Colo, yesNo(result.OK), logErrorText(result.Error), time.Since(startedAt).Round(time.Millisecond))
 		}()
 	}
-	fail := func(err error) Result { result.Error = err.Error(); return result }
+	fail := func(err error) Result {
+		result.Error = err.Error()
+		var recoveryError *proxyRecoveryError
+		result.proxyFailure = errors.As(err, &recoveryError)
+		return result
+	}
 	timeout := time.Duration(config.TimeoutMs) * time.Millisecond
 	address := net.JoinHostPort(strings.Trim(target.IP, "[]"), strconv.Itoa(target.Port))
 	var connection net.Conn
@@ -144,6 +150,8 @@ func measureAttempt(ctx context.Context, target Target, config Config) Result {
 		return fail(fmt.Errorf("无效的 Cloudflare trace 响应：缺少或错误的域名、IP 或机房信息"))
 	}
 	result.Colo, result.Loc = colo, fields["loc"]
+	// Cloudflare trace 已验证，代理可用性不受目标延迟筛选结果影响。
+	config.markProxyHealthy()
 	if result.Latency > int64(config.LatencyLimit) {
 		return result
 	}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -38,10 +39,11 @@ func measureDownload(ctx context.Context, measurement measurementRequest, cfg Co
 	if err == nil {
 		cfg.markProxyHealthy()
 	}
-	if err == nil || cfg.proxyPool == nil || cfg.proxy == nil || ctx.Err() != nil {
+	var recoveryError *proxyRecoveryError
+	if err == nil || errors.As(err, &recoveryError) || cfg.proxyPool == nil || cfg.proxy == nil || ctx.Err() != nil {
 		return result, err
 	}
-	replaced, recoveryErr := cfg.recoverProxy(ctx, time.Duration(cfg.TimeoutMs)*time.Millisecond, true)
+	replaced, recoveryErr := cfg.recoverProxy(ctx, true)
 	if recoveryErr != nil {
 		return result, fmt.Errorf("%w; 代理检查或更换失败: %v", err, recoveryErr)
 	}
